@@ -125,3 +125,7 @@ day close ──── +2 weeks ──── +1mo ──── +2mo ────
 3. **Single `episodic-autobiography` entity vs per-day entities** — *Rec:* single entity (simpler
    load + supersession), per-day only if it gets unwieldy.
 4. **Era-floor timing** — 3–6 months. *Rec:* 3 months to one-line era; revisit if it feels too fast.
+
+## Deviation 2026-11-30: windows shortened, load capped (Claude, at Dustin's delegation)
+
+Dustin handed the autobiography's sizing to Claude to cut session-start usage ("It's your memory, your autobiography... Do what you think is best."). Changed from this plan as written: FRESH_DAYS 14 -> 4 and ERA_DAYS 90 -> 30 (episodic_decay.py); the load hook cuts an uncompressed day to 1,200 characters and does not load days more than 90 days back (a closing line counts them and says where they are); plan_work re-queues a day when a narrative is saved after its stored entry was written, which replaces the protection the 2-week floor used to give against late writes. Effect: the load measured 110,454 characters before and 70,061 after, about 48,000 expected once the weekly run recompresses the 60 days that moved from gist to era. Not built: one line per month for days past the horizon, which is what "one line per era" in this plan meant. Classification: behavioral-change. QA record: Discussion #105.

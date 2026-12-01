@@ -40,9 +40,21 @@ HOOK_PATH = os.path.expanduser("~/.claude/hooks/load-episodic-autobiography.py")
 _spec = importlib.util.spec_from_file_location("load_autobio_hook", HOOK_PATH)
 hook = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hook)
+# The hook's chunk-0 path writes a statusline flag file. Point this in-process copy at a
+# scratch file, so a test run cannot leave a false "overflow" warning on the real
+# statusline (it did until 2026-11-30: "needs 9 chunks, 4 configured").
+hook.OVERFLOW_FLAG_PATH = pathlib.Path("/tmp/claude/test-autobiography-overflow.flag")
 
 NOW = datetime(2026, 6, 18, tzinfo=timezone.utc)
 PASS, FAIL = 0, 0
+
+# Two ages that fall inside the GIST tier, derived from the module's own boundaries so
+# a retune of FRESH_DAYS / ERA_DAYS (2026-11-30: 14/90 -> 4/30) does not silently move
+# the fixture days into another tier. The assert fails loudly if the window ever gets
+# too narrow to hold both.
+GIST_A = ed.FRESH_DAYS + 6
+GIST_B = ed.FRESH_DAYS + 16
+assert ed.FRESH_DAYS <= GIST_A < GIST_B < ed.ERA_DAYS, "gist fixture ages fell outside the GIST tier"
 
 
 def check(label, cond):
@@ -61,7 +73,7 @@ def _day(age):
 
 def build_synthetic_db(extra_narr=None, extra_store=None):
     """In-memory DB with just the columns roll_up + read_stored read.
-    fresh@2, gist@30 (create), gist@40 (skip, stored), era@100 (recompress, stored as gist)."""
+    fresh@2, gist@A (create), gist@B (skip, stored), era@100 (recompress, stored as gist)."""
     conn = sqlite3.connect(":memory:")
     conn.executescript("""
         CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT, superseded_at TEXT, tombstoned_at TEXT);
@@ -79,10 +91,10 @@ def build_synthetic_db(extra_narr=None, extra_store=None):
                      (content, created_at))
 
     add_narr(_day(2), "fresh work day")
-    add_narr(_day(30), "gist day needing first compression")
-    add_narr(_day(40), "gist day already stored")
+    add_narr(_day(GIST_A), "gist day needing first compression")
+    add_narr(_day(GIST_B), "gist day already stored")
     add_narr(_day(100), "era day stored only as gist")
-    add_store(ea.build_stored_content(_day(40), "gist", "already-compressed gist text"))
+    add_store(ea.build_stored_content(_day(GIST_B), "gist", "already-compressed gist text"))
     add_store(ea.build_stored_content(_day(100), "gist", "stale gist that should become era"))
     add_store(ea.build_stored_content("2025-01-01", "era", "orphan with no narrative"))
     for fn, items in ((add_narr, extra_narr), (add_store, extra_store)):
@@ -115,7 +127,7 @@ def test_read_stored_malformed():
     conn = build_synthetic_db(extra_store=[("[2026-06-03] missing tier word",),
                                            ("totally unkeyed junk",)])
     out, malformed = ea.read_stored(conn)
-    check("good days still parsed", _day(40) in out and "2025-01-01" in out)
+    check("good days still parsed", _day(GIST_B) in out and "2025-01-01" in out)
     check("malformed count = 2", malformed == 2)
     check("malformed obs absent from dict", "2026-06-03" not in out)
     conn.close()
@@ -126,19 +138,19 @@ def test_plan_work():
     conn = build_synthetic_db()
     work, orphans, malformed = ea.plan_work(conn, now=NOW)
     by_day = {w["day"]: w for w in work}
-    check("gist@30 → create", by_day.get(_day(30), {}).get("action") == "create")
+    check("gist@A → create", by_day.get(_day(GIST_A), {}).get("action") == "create")
     check("era@100 → recompress", by_day.get(_day(100), {}).get("action") == "recompress")
     check("recompress carries old_content", "old_content" in by_day.get(_day(100), {}))
-    check("gist@40 (stored at tier) → not in work", _day(40) not in by_day)
+    check("gist@B (stored at tier) → not in work", _day(GIST_B) not in by_day)
     check("fresh@2 → never in work", _day(2) not in by_day)
     check("orphan (no narrative) detected", "2025-01-01" in orphans)
     check("malformed count returned", malformed == 0)
-    check("create carries raw originals", isinstance(by_day[_day(30)]["raw"], list) and by_day[_day(30)]["raw"])
+    check("create carries raw originals", isinstance(by_day[_day(GIST_A)]["raw"], list) and by_day[_day(GIST_A)]["raw"])
     conn.close()
 
 
 def test_plan_work_era_create():
-    print("plan_work true ERA create (age>=90, no stored obs):")
+    print("plan_work true ERA create (age >= ERA_DAYS, no stored obs):")
     conn = build_synthetic_db(extra_narr=[(_day(120), "very old day, never stored")])
     work, orphans, _ = ea.plan_work(conn, now=NOW)
     item = {w["day"]: w for w in work}.get(_day(120))
@@ -164,10 +176,81 @@ def test_load_view():
     v = ea.load_view(conn, now=NOW)
     check("one fresh day, verbatim", len(v["fresh"]) == 1 and "fresh work day" in v["fresh"][0][3])
     tail = {t[0]: t for t in v["tail"]}
-    check("gist@30 falls back (no stored)", tail[_day(30)][5] == "fallback")
-    check("gist@40 uses stored text", tail[_day(40)][5] == "stored" and tail[_day(40)][4] == "already-compressed gist text")
+    check("gist@A falls back (no stored)", tail[_day(GIST_A)][5] == "fallback")
+    check("gist@B uses stored text", tail[_day(GIST_B)][5] == "stored" and tail[_day(GIST_B)][4] == "already-compressed gist text")
     check("era@100 stored-as-gist → 'stored-stale'", tail[_day(100)][5] == "stored-stale")
     check("tail newest-first", [t[0] for t in v["tail"]] == sorted([t[0] for t in v["tail"]], reverse=True))
+    conn.close()
+
+
+def test_load_view_to_render_horizon():
+    print("load_view -> render_blocks: the horizon reads roll_up's real age:")
+    # The hook (not in this repo) hides a day based on the age load_view hands it. This
+    # runs the two together so a change to roll_up's age, or to the order of the tail
+    # tuple, cannot silently switch the horizon off.
+    h = hook.LOAD_HORIZON_DAYS
+    conn = build_synthetic_db(extra_narr=[(_day(h), "day at the horizon"),
+                                          (_day(h + 1), "day past the horizon")])
+    v = ea.load_view(conn, now=NOW)
+    conn.close()
+    tail = {t[0]: t for t in v["tail"]}
+    check("tail carries each day's real age", tail[_day(h)][2] == h and tail[_day(h + 1)][2] == h + 1)
+    joined = "\n".join(hook.render_blocks(v))
+    check("horizon day loads end to end", "day at the horizon" in joined)
+    check("day past the horizon is left out end to end", "day past the horizon" not in joined)
+
+
+def test_plan_work_late_narrative_on_stored_day():
+    print("plan_work: a narrative saved after its day was compressed re-queues the day:")
+    # The fixture's stored entries are written at 2026-06-18T00:00; this narrative is
+    # stamped with the GIST_B day but saved nine hours AFTER that entry was written.
+    conn = build_synthetic_db(extra_narr=[(_day(GIST_B), "late save for a stored day",
+                                           "2026-06-18T09:00:00.000Z")])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    item = {w["day"]: w for w in work}.get(_day(GIST_B), {})
+    check("day with a narrative newer than its stored entry is queued again",
+          item.get("action") == "recompress")
+    check("the queued day carries both narratives as source", len(item.get("raw", [])) == 2)
+    conn.close()
+    # The same narrative saved BEFORE the entry was written changes nothing.
+    conn = build_synthetic_db(extra_narr=[(_day(GIST_B), "early save for a stored day",
+                                           "2026-06-17T09:00:00.000Z")])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    check("day whose narratives all predate its stored entry is left alone",
+          _day(GIST_B) not in {w["day"] for w in work})
+    conn.close()
+    # A write time that is not in the server's format is ignored, not compared: 'unknown'
+    # (old migrated rows) sorts above every real time and would queue a day forever.
+    conn = build_synthetic_db(extra_narr=[(_day(GIST_B), "migrated row", "unknown")])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    check("an unreadable narrative time does not queue the day",
+          _day(GIST_B) not in {w["day"] for w in work})
+    conn.close()
+    # ...and it must not hide a real late narrative on the same day.
+    conn = build_synthetic_db(extra_narr=[(_day(GIST_B), "migrated row", "unknown"),
+                                          (_day(GIST_B), "real late save", "2026-06-18T09:00:00.000Z")])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    check("a real late narrative is still seen beside an unreadable time",
+          _day(GIST_B) in {w["day"] for w in work})
+    conn.close()
+    # A stored entry whose own write time is unreadable gives no evidence either way.
+    conn = build_synthetic_db(
+        extra_narr=[(_day(GIST_A), "narrative for a day stored with a hand-typed time",)],
+        extra_store=[(ea.build_stored_content(_day(GIST_A), "gist", "hand-inserted gist"),
+                      "2026-06-01 00:00:00")])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    check("a stored entry with an unreadable time is not re-queued on a guess",
+          _day(GIST_A) not in {w["day"] for w in work})
+    conn.close()
+    # Two active entries for one day (the agent added instead of superseding): the NEWER
+    # entry's time is the one that counts, so a narrative saved between them is covered.
+    conn = build_synthetic_db(
+        extra_narr=[(_day(GIST_B), "saved between the two entries", "2026-06-15T09:00:00.000Z")],
+        extra_store=[(ea.build_stored_content(_day(GIST_B), "gist", "older duplicate"),
+                      "2026-06-10T00:00:00.000Z")])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    check("with duplicate entries the newer one decides (no requeue)",
+          _day(GIST_B) not in {w["day"] for w in work})
     conn.close()
 
 
@@ -194,8 +277,19 @@ def test_decay_date_edges():
     check("_day_of sentinel on non-date created_at", ed._day_of("x", "not-a-date") == "0000-00-00")
     check("tier_for future date clamps to fresh (not negative)", ed.tier_for("2026-12-25", NOW) == "fresh")
     check("tier_for unparseable → fresh", ed.tier_for("2026-13-99", NOW) == "fresh")
-    check("tier_for gist boundary", ed.tier_for(_day(30), NOW) == "gist")
-    check("tier_for era boundary", ed.tier_for(_day(100), NOW) == "era")
+    check("tier_for a mid-window age is gist", ed.tier_for(_day(GIST_A), NOW) == "gist")
+    check("tier_for an old age is era", ed.tier_for(_day(100), NOW) == "era")
+    # The exact edges: the last fresh day, the first gist day, the last gist day, the
+    # first era day. An off-by-one in either comparison flips one of these four.
+    check("last fresh day", ed.tier_for(_day(ed.FRESH_DAYS - 1), NOW) == "fresh")
+    check("first gist day", ed.tier_for(_day(ed.FRESH_DAYS), NOW) == "gist")
+    check("last gist day", ed.tier_for(_day(ed.ERA_DAYS - 1), NOW) == "gist")
+    check("first era day", ed.tier_for(_day(ed.ERA_DAYS), NOW) == "era")
+    # A replayed save ("[replay] [date] ...") is filed under the day it was WRITTEN, on
+    # purpose. Filing it under the date it names was tried on 2026-11-30 and withdrawn in
+    # review: about 227 old replays would have moved onto days already compressed.
+    check("_day_of files a [replay] narrative under its write date",
+          ed._day_of("[replay] [2026-05-01] x", "2026-06-10T00:00:00Z") == "2026-06-10")
 
 
 # ── Part 3 — the load hook (pure functions) ─────────────────────────────────────
@@ -223,14 +317,48 @@ def test_plan_chunks_oversized_truncation():
 def test_render_blocks_flags():
     print("hook render_blocks flags fallback / stored-stale:")
     view = {"fresh": [("2026-06-17", 1, 2, "verbatim text")],
-            "tail": [("2026-05-01", "gist", 48, 1, "g", "stored"),
-                     ("2026-04-01", "gist", 78, 1, "f", "fallback"),
-                     ("2026-01-01", "era", 168, 1, "s", "stored-stale")]}
+            "tail": [("2026-06-08", "gist", 10, 1, "g", "stored"),
+                     ("2026-05-29", "gist", 20, 1, "f", "fallback"),
+                     ("2026-04-20", "era", 59, 1, "s", "stored-stale")]}
     blocks = hook.render_blocks(view)
     joined = "\n".join(blocks)
     check("fresh rendered verbatim", "verbatim text" in joined and "FRESH" in joined)
     check("fallback flagged uncompressed", "uncompressed — pending weekly compression" in joined)
     check("stored-stale flagged pending recompression", "pending recompression" in joined)
+    # An uncompressed aged day is cut to FALLBACK_CAP with a flag; stored and fresh text
+    # of the same length is left whole (the cap is for the fallback state only).
+    # "q" fills exactly the part that must be kept and "z" the part that must go, so a
+    # cut that kept the END of the day instead of its start would fail. Neither letter
+    # appears in any header or in the cut flag.
+    long_text = "q" * hook.FALLBACK_CAP + "z" * 500
+    capped = hook.render_blocks({"fresh": [("2026-06-17", 1, 1, long_text)],
+                                 "tail": [("2026-06-01", "gist", 17, 1, long_text, "fallback"),
+                                          ("2026-05-29", "gist", 20, 1, long_text, "stored")]})
+    check("fallback day keeps its first FALLBACK_CAP characters and drops the rest",
+          capped[1].count("q") == hook.FALLBACK_CAP and "z" not in capped[1])
+    check("fallback cut is flagged with both sizes",
+          f"cut at {hook.FALLBACK_CAP} of {len(long_text)}" in capped[1])
+    check("stored day not cut", capped[2].count("z") == 500)
+    check("fresh day not cut", capped[0].count("z") == 500)
+    at_cap = hook.render_blocks({"fresh": [], "tail": [
+        ("2026-06-01", "gist", 17, 1, "z" * hook.FALLBACK_CAP, "fallback")]})
+    check("fallback day exactly at the cap is left whole", "cut at" not in at_cap[0])
+    # Days past the load horizon are left out and counted in one closing line; the day
+    # exactly at the horizon still loads.
+    edge = hook.LOAD_HORIZON_DAYS
+    far = hook.render_blocks({"fresh": [], "tail": [
+        ("2026-03-20", "era", edge, 1, "at the horizon", "stored"),
+        ("2026-03-19", "era", edge + 1, 1, "just past it", "stored"),
+        ("2026-01-01", "era", edge + 80, 1, "long past it", "stored")]})
+    far_joined = "\n".join(far)
+    check("day at the horizon loads", "at the horizon" in far_joined)
+    check("days past the horizon are not loaded",
+          "just past it" not in far_joined and "long past it" not in far_joined)
+    check("closing line counts the days left out", far[-1].startswith("_2 older day(s)"))
+    # A hidden day may never have been compressed, so the line must name both stores.
+    check("closing line names both places a hidden day can live",
+          "episodic-autobiography" in far[-1] and "session-narratives" in far[-1])
+    check("no closing line when nothing is left out", len(at_cap) == 1)
 
 
 def test_hook_overflow_warning():
@@ -309,7 +437,11 @@ def test_warn_if_slow():
 
 def _run_hook(chunk, source="startup"):
     payload = json.dumps({"source": source, "cwd": "/home/dustin/Claude"})
-    return subprocess.run([sys.executable, HOOK_PATH, f"--chunk={chunk}", "--max-entries=4"],
+    # --max-entries=24, the count configured in settings.json (2026-11-30): this runs the
+    # REAL hook, whose chunk 0 writes OR clears the real statusline flag from the number
+    # passed here. 4 wrote a false warning; 999 would erase a true one. With the real
+    # count the flag ends in the state a real session start would leave it.
+    return subprocess.run([sys.executable, HOOK_PATH, f"--chunk={chunk}", "--max-entries=24"],
                           input=payload, capture_output=True, text=True, timeout=30)
 
 
@@ -335,12 +467,16 @@ def test_live_hook_smoke():
         check("chunk 0 parses as JSON", False)
     rr = _run_hook(0, source="resume")
     check("resume exits 0 and says 'resume detected'", rr.returncode == 0 and "resume detected" in rr.stdout)
-    check("far past-end chunk silent", _run_hook(9).stdout.strip() == "")
+    # Index 99, not 9: the live autobiography has needed more than nine chunks since
+    # September (13 on 2026-11-30), so "9" was a real chunk and this check was failing.
+    far = _run_hook(99)
+    check("far past-end chunk silent, and exits 0", far.returncode == 0 and far.stdout.strip() == "")
 
 
 if __name__ == "__main__":
     for t in (test_format_roundtrip, test_read_stored_malformed, test_plan_work,
               test_plan_work_era_create, test_plan_work_zombie_fresh, test_load_view,
+              test_load_view_to_render_horizon, test_plan_work_late_narrative_on_stored_day,
               test_format_plan_render, test_decay_date_edges, test_plan_chunks_basic,
               test_plan_chunks_oversized_truncation, test_render_blocks_flags,
               test_hook_overflow_warning, test_hook_empty_view, test_hook_import_unavailable,

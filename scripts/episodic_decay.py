@@ -26,17 +26,36 @@ from pathlib import Path
 
 DB_PATH = Path.home() / ".claude" / "memory.db"
 
-# Dustin's gradient: verbatim for two weeks, then gist, then a one-line era by ~3 months.
-FRESH_DAYS = 14
-ERA_DAYS = 90
+# The gradient: verbatim for 4 days, then a gist paragraph, then a one-line era from 30
+# days. Was 14 / 90 until 2026-11-30, when the loaded autobiography measured
+# 110,454 characters at every session start and usage was the problem to solve; Dustin
+# handed the sizing to Claude ("It's your memory, your autobiography"). Why these two
+# numbers: live work is carried by the continuity threads and the in-flight roster, so
+# the verbatim window only needs to reach back as far as a session is still likely to
+# be resumed, and a day older than a month is recalled by what it was about, not by a
+# paragraph. 4 keeps ages 0-3 verbatim, which carries Friday's work through an ordinary
+# weekend (not a three-day one). A day that ages out is not lost: until the weekly run
+# compresses it the hook shows it cut to its cap, then it is a gist. A narrative saved
+# after a day's gist was written joins that gist at the next weekly run (plan_work).
+FRESH_DAYS = 4
+ERA_DAYS = 30
 
 # Narratives are authored with a leading [YYYY-MM-DD] (the session's date); that is the
 # day the work happened, which is what we group on (created_at is the write time, often
-# the next day after a late session).
+# the next day after a late session). A replayed session-end save starts with "[replay] "
+# BEFORE its date, so this pattern does not match it and it is filed under the day it was
+# written. That is deliberate: filing replays under the date they name was tried on
+# 2026-11-30 and withdrawn in review, because about 227 existing replays would have moved
+# onto days whose stored text was already written.
 _DATE_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2})")
 # Bare YYYY-MM-DD (no leading bracket) — used to validate the created_at fallback slice.
 # _DATE_RE can't do this: it requires a leading '[', which the created_at slice lacks.
 _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}$")
+# created_at exactly as the memory server writes it (JavaScript toISOString: fixed width,
+# milliseconds, trailing Z). Only values of this shape are compared as times, because
+# only they sort correctly as plain text. Rows migrated from the old JSONL store can
+# carry the literal 'unknown', which would sort above every real time.
+SERVER_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 
 
 def _day_of(content, created_at):
@@ -87,14 +106,21 @@ def roll_up(conn, now=None):
     """Group session-narratives by day and assign each day its tier.
 
     Returns day-entries (newest first):
-      {day, tier, age_days, sessions, needs_compression,
+      {day, tier, age_days, sessions, needs_compression, newest_at,
        merged (verbatim — FRESH only) | raw ([narratives] — GIST/ERA, the agent's source)}.
     """
     if now is None:
         now = datetime.now(timezone.utc)
     by_day = {}
-    for day, content, _ in load_session_narratives(conn):
+    # day -> write time of its newest narrative. A created_at in the server's fixed-width
+    # format sorts by time as plain text; any other shape is ignored here (SERVER_TIME_RE).
+    # plan_work uses this to notice a narrative that was saved AFTER the day's compressed
+    # entry was written.
+    newest = {}
+    for day, content, created_at in load_session_narratives(conn):
         by_day.setdefault(day, []).append(content)
+        if SERVER_TIME_RE.match(created_at or "") and created_at > newest.get(day, ""):
+            newest[day] = created_at
 
     entries = []
     for day in sorted(by_day, reverse=True):
@@ -107,6 +133,7 @@ def roll_up(conn, now=None):
         entry = {
             "day": day, "tier": tier, "age_days": age, "sessions": len(narrs),
             "needs_compression": tier in ("gist", "era"),
+            "newest_at": newest.get(day, ""),
         }
         if tier == "fresh":
             entry["merged"] = "\n\n".join(narrs)   # the full day-entry, no LLM needed

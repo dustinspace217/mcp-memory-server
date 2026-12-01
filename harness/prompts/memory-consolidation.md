@@ -125,7 +125,7 @@ has already been computed by `run-consolidation.sh` and written to
 (Bulleted, not numbered, so these sub-steps don't merge with the global workflow's steps 4/5 below.)
 
 - **Read the plan.** `cat ~/Claude/consolidator/autobiography-work.txt`. If the file is absent, or
-  its header says 0 days need prose, **skip Pass F entirely** (nothing aged past a tier boundary
+  its header says 0 days need prose, **skip Pass F entirely** (no day needs new prose
   this week). If the header reports MALFORMED key(s), hand-inspect/fix those obs and note it.
 - **CREATE days.** For each `CREATE` day, synthesise ONE compressed entry FROM THE ORIGINAL
   narratives shown for that day — synthesis, NOT concatenation; merge that day's concurrent sessions
@@ -135,10 +135,18 @@ has already been computed by `run-consolidation.sh` and written to
   `episodic-autobiography` (memoryType `narrative`, importance 3, contextLayer null). The content
   MUST begin with the key `[YYYY-MM-DD · gist]` or `[YYYY-MM-DD · era]` (the date is the day from the
   work plan) — this key is what makes the obs idempotent and orderable.
-- **RECOMPRESS days.** For each `RECOMPRESS` day (one that crossed gist→era), derive the new shorter
-  ERA line FROM THE ORIGINAL narratives (NEVER from the existing gist — re-summarising a summary is
-  telephone-game drift), then `mcp__memory__supersede_observations` the exact old obs quoted in the
-  work plan with the new `[YYYY-MM-DD · era] …` content.
+- **RECOMPRESS days.** A day is listed as `RECOMPRESS` for one of two reasons, printed under its
+  header: its tier changed (it aged from gist to era), or a narrative was saved after its stored
+  entry was written, so the entry is missing it. Either way: write the tier NAMED IN THAT DAY'S
+  HEADER (`→ GIST` = a short paragraph, `→ ERA` = a single line), derived FROM THE ORIGINAL
+  narratives (NEVER from the existing entry — re-summarising a summary is telephone-game drift),
+  then `mcp__memory__supersede_observations` the exact old obs quoted in the work plan with the new
+  `[YYYY-MM-DD · gist] …` or `[YYYY-MM-DD · era] …` content, keyed with the tier you wrote. ALWAYS
+  write, even when the new text barely differs from the old: the new write is what takes the day
+  off next week's plan.
+- **Order and size.** Work through the days in the order listed. The plan is idempotent: a day you
+  do not reach stays queued for the next run, so stop cleanly if the budget runs out and say in
+  your report how many days were left.
 - **ORPHANS.** For any orphan listed (a stored day no longer backed by the rollup — its narratives
   were removed, or it is now fresh again): leave it unless clearly stale; note it in your report.
 - **Iron rule.** Always compress FROM THE ORIGINAL; never re-summarise an existing gist/era; never

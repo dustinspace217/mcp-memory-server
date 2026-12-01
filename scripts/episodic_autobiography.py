@@ -13,7 +13,7 @@ The decay gradient has two halves:
     consolidation agent follows to compress newly-aged days.
 
 Division of labour (why this split):
-  - FRESH days (< 14d) are NEVER stored here — they load verbatim straight from
+  - FRESH days (younger than FRESH_DAYS) are NEVER stored here — they load verbatim straight from
     `session-narratives` (via episodic_decay.roll_up's `merged`). Storing them would
     duplicate the raw log. So this entity holds ONLY the compressed tail.
   - The actual gist/era *text* is LLM-synthesised (a coherent day-narrative, not a
@@ -40,7 +40,7 @@ from pathlib import Path
 # Import the deterministic rollup. Same directory, both stdlib-only. The load hook
 # adds this directory to sys.path before importing this module, so a bare import works
 # whether run as __main__ here or imported from the hook.
-from episodic_decay import roll_up, FRESH_DAYS, ERA_DAYS
+from episodic_decay import roll_up, FRESH_DAYS, ERA_DAYS, SERVER_TIME_RE
 
 DB_PATH = Path.home() / ".claude" / "memory.db"
 
@@ -71,7 +71,7 @@ def parse_stored_content(content):
 
 
 def read_stored(conn):
-    """Return (out, malformed): `out` is {day: (tier, full_content)} for ACTIVE
+    """Return (out, malformed): `out` is {day: (tier, full_content, created_at)} for ACTIVE
     observations on the episodic-autobiography entity; `malformed` is the COUNT of active
     obs whose `[date · tier]` key did not parse.
 
@@ -93,14 +93,31 @@ def read_stored(conn):
            ORDER BY o.created_at ASC""", (STORE_ENTITY,)).fetchall()
     out = {}
     malformed = 0
-    for content, _ in rows:               # ASC + overwrite ⇒ newest wins per day
+    for content, created_at in rows:      # ASC + overwrite ⇒ newest wins per day
         parsed = parse_stored_content(content)
         if parsed:
             day, tier, _text = parsed
-            out[day] = (tier, content)
+            # created_at (when this entry was written) lets plan_work see a narrative
+            # that arrived later than the entry it should be part of.
+            out[day] = (tier, content, created_at or "")
         else:
             malformed += 1
     return out, malformed
+
+
+def _written_before(stored_at, newest_narrative_at):
+    """True when a day's stored entry was written BEFORE the day's newest narrative, so
+    the entry cannot contain it. Both are observation created_at values; they are compared
+    only when both have the server's fixed-width time format, which sorts by time as plain
+    text. Anything else (empty, the migrated literal 'unknown', a hand-typed time) returns
+    False: with no evidence of a late arrival the day is left alone, never re-queued on a
+    guess, and an unreadable time can never queue a day every week forever.
+    Known gap, accepted: the weekly plan is written up to two hours before the agent
+    writes the entry, so a narrative saved inside that window is in neither the plan nor
+    a later one (the entry is newer than it)."""
+    if not (SERVER_TIME_RE.match(stored_at or "") and SERVER_TIME_RE.match(newest_narrative_at or "")):
+        return False
+    return newest_narrative_at > stored_at
 
 
 def plan_work(conn, now=None):
@@ -111,7 +128,16 @@ def plan_work(conn, now=None):
       action 'create'     — aged day with no stored obs yet (compress from raw).
       action 'recompress' — stored tier is stale (day crossed gist→era); the new tier
                             is derived from the ORIGINAL raw again, never the old gist.
-    Days already stored at the correct tier are skipped (the idempotency that lets the
+                            ALSO when a narrative was saved after the stored entry was
+                            written (a session resumed for days stamps its start date, so
+                            its save can land on a day already compressed). Without this
+                            the late narrative never reaches the loaded day: with a 4-day
+                            fresh window about 1 in 6 ordinary narratives is stamped 4+ days
+                            before it is saved (measured 2026-11-30: 23 of 141 since October).
+                            It ends when the agent rewrites the entry (its prompt requires a
+                            write for every listed day): the new entry is newer than the
+                            narrative, so the day is not queued again.
+    Days already stored at the correct tier, with no narrative newer than the entry, are skipped (the idempotency that lets the
     weekly run be a cheap no-op once the tail is current). Each item carries `raw` (the
     day's original narratives) so the agent compresses from source, and `old_content`
     on a recompress so it can supersede the exact prior obs.
@@ -136,11 +162,14 @@ def plan_work(conn, now=None):
         if day not in stored:
             item["action"] = "create"
             work.append(item)
-        elif stored[day][0] != e["tier"]:
+        elif stored[day][0] != e["tier"] or _written_before(stored[day][2], e["newest_at"]):
             item["action"] = "recompress"
+            # Printed in the plan so the agent knows which tier to write and why.
+            item["reason"] = ("tier changed" if stored[day][0] != e["tier"]
+                              else "a narrative was saved after this entry was written")
             item["old_content"] = stored[day][1]
             work.append(item)
-        # else: stored at the correct tier already → no work
+        # else: stored at the correct tier, and no narrative newer than the entry → no work
     # Orphans = stored days the rollup no longer backs at a compressible tier:
     #   (a) day absent from the rollup (its narratives were removed), OR
     #   (b) day rolled up as FRESH — a clock moving backward, or a new narrative added to
@@ -161,10 +190,10 @@ def load_view(conn, now=None):
                source 'stored'   → text is the compressed gist/era prose.
                source 'fallback' → the day has aged past FRESH but no compressed obs
                                     exists yet (the weekly agent hasn't run since it
-                                    crossed). We show the raw merged narratives so the
-                                    day is never INVISIBLE — bounded by the hook's
-                                    chunking — flagged so the un-compressed state is
-                                    obvious. Graceful degradation, not data loss."""
+                                    crossed). We return the raw merged narratives so the
+                                    day is not invisible; the hook cuts them to its
+                                    FALLBACK_CAP and flags the un-compressed state.
+                                    Graceful degradation, not data loss."""
     if now is None:
         now = datetime.now(timezone.utc)
     stored, _malformed = read_stored(conn)
@@ -176,7 +205,7 @@ def load_view(conn, now=None):
             continue
         day = e["day"]
         if day in stored:
-            stored_tier, content = stored[day]
+            stored_tier, content, _stored_at = stored[day]
             parsed = parse_stored_content(content)
             text = parsed[2] if parsed else content
             # stored_tier != the rolled-up tier ⇒ the day crossed a boundary (e.g. gist→era)
@@ -215,7 +244,8 @@ def _format_plan(work, orphans, malformed=0):
         lines.append(f"===== {it['day']}  {it['action'].upper()} → {it['tier'].upper()}  "
                      f"(age {it['age_days']}d, {it['sessions']} session(s)) =====")
         if it["action"] == "recompress":
-            lines.append(f"  (supersede this exact stored obs:)\n  {it['old_content']}")
+            lines.append(f"  (reason: {it.get('reason', 'tier changed')}; write the tier named above; "
+                         f"supersede this exact stored obs:)\n  {it['old_content']}")
         for i, narr in enumerate(it["raw"], 1):
             lines.append(f"--- original narrative {i}/{len(it['raw'])} ---")
             lines.append(narr)
