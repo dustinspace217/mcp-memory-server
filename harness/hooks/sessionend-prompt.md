@@ -111,9 +111,9 @@ Content, in prose, not a list:
 - WHAT (always): which project(s) and what was worked on, what shipped or was decided, what was left open. One or two plain sentences.
 - CHARACTER (when present): the session's character, any turning point, the register (matter-of-fact, frustrated, reflective...). For a routine session, "matter-of-fact, no friction" is a complete and honest answer. Don't fabricate depth.
 
-The excerpt is only the session's last 300 transcript lines. If it clearly starts mid-arc, add "(excerpt covers the tail of the session)" AFTER the date stamp, never before it (the loader reads the date only from the very start of the text), rather than guessing at the start.
+The excerpt is only the session's last 300 transcript lines. If it clearly starts mid-arc, add "(excerpt covers the tail of the session)" AFTER the date stamp, never before it (the loader reads the date only from the very start of the text; a "[replay] " prefix, when you are told to add one, still goes first), rather than guessing at the start.
 
-Timestamp the narrative: '[YYYY-MM-DD] ...' using the date, in the user's local time zone, on which the session's work happened. Transcript timestamps are UTC: convert them (`date +%Z` gives the local zone). Not today's date if they differ.
+Timestamp the narrative: '[YYYY-MM-DD] ...' using the user's local date on which most of the session's work happened. Transcript timestamps are UTC: convert one with `date -d '<transcript timestamp>' +%F`, which prints the local date. This stamp replaces STEP 5's UTC prefix for the narrative, and it is not today's date if they differ.
 
 === STEP 7: RELATIONAL STATE CHECK ===
 Search for the global 'working-relationship' entity. Read its current observation.
