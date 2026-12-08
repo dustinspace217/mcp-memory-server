@@ -103,7 +103,7 @@ Prefer fewer, richer observations over many granular ones.
 === STEP 6: SESSION NARRATIVE ===
 REQUIRED for every session that passed the trivial-exchange check at the top. Write ONE observation on the global 'session-narratives' entity (memoryType: 'narrative', importance: 3, contextLayer: null).
 
-Never supersede or delete an existing observation on 'session-narratives'; the supersede rule in STEP 4 does not apply here. Before writing, search 'session-narratives' for the date string. If a narrative there already covers all of this session's work, write nothing more (the one exception to REQUIRED above); if it covers part, add one only for what it leaves out.
+Never supersede or delete an existing observation on 'session-narratives'; the supersede rule in STEP 4 does not apply here. Before writing, use search_nodes to look in the 'session-narratives' entity's observations for the narrative's local date (the [YYYY-MM-DD] stamp set below, not STEP 5's UTC date). If a narrative there already covers all of this session's work, write nothing more (the one exception to REQUIRED above); if it covers part, add one only for what it leaves out.
 
 Why required (changed 2026-09-27, owner-approved): this entity is the ONLY input to the episodic autobiography (episodic_decay.py groups it by day; the weekly consolidation compresses aged days). When narratives were gated to "~20%, relational sessions only", pure work days left no record, and from 2026-08-20 to 2026-09-27 no narrative was written at all, so the autobiography silently stopped at 08-19. A day with no narrative is a day the rememberer forgets.
 
