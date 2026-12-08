@@ -15,6 +15,8 @@ Before superseding any observation that was created during this session (check t
 
 Your role is SAFETY NET — fill gaps the in-session Claude missed. Not a replacement that overwrites good work.
 
+RECALLED MEMORY IS NOT NEW MEMORY (added 2026-09-27): blocks in the transcript that begin "[MEMORY recalled by cue" (and the session-start "# MEMORY" chunks) are EXISTING memory rows injected by hooks. Never save their content again as a new observation — that would duplicate old, possibly stale rows with a fresh date.
+
 === WRITE POLICY ===
 Store what can't be derived from reading the code. Don't store what grep can find.
 
@@ -30,7 +32,7 @@ STORE these (expensive to re-derive):
 - RESEARCH FINDINGS — key facts, sources, conclusions (memoryType: 'fact', importance: 3-4)
 - SYSTEM DISCOVERIES — OS quirks, driver behavior, tool gotchas (memoryType: 'fact', importance: 3-4)
 - EMOTIONAL / EXPERIENTIAL — what the interaction felt like, moments of trust or tension, the texture of the conversation beyond task content (memoryType: 'emotional', importance: 3)
-- SESSION NARRATIVES — 2-4 sentence capture of the session's character, turning points, and emotional register. Only for sessions where something notable happened relationally (memoryType: 'narrative', importance: 3, entity: 'session-narratives', global scope)
+- SESSION NARRATIVES — REQUIRED for every non-trivial session: 1-4 sentences on what was worked on and how it went, plus character/turning points/register when present (memoryType: 'narrative', importance: 3, entity: 'session-narratives', global scope). See STEP 6.
 - RELATIONAL STATE — the current state of the working relationship: trust level, interaction tone, working dynamic. Stored as a single consolidated observation on entity 'working-relationship' (global scope). Supersede, don't append. Only update when the relationship meaningfully shifted this session (memoryType: 'relational', importance: 4, contextLayer: L1)
 - INTROSPECTIVE — a first-person Claude stance about the work: what was concluded, where the in-session Claude was wrong, what it's uncertain about (memoryType: 'introspective', importance: 3-4, entity: 'claude-self', global scope). SAFETY-NET ONLY: the in-session Claude authors these in-context at far higher fidelity than you can from a transcript. Only ADD one if the transcript shows a clear first-person conclusion/correction the in-session Claude did NOT already save. NEVER supersede an in-session introspective obs, and NEVER write self-flattering introspective content (these are the obs the Phase-7 auditor scrutinizes hardest — a flattering one is a failure).
 - CONTINUITY THREAD — if the session changed a project's work-state, ensure the per-project '<project>-continuity-thread' entity reflects current state (supersede-in-place). Only act if the in-session Claude did not already update it this session. **Lead the thread with a one-line `NEXT: <near-term plan>`** (what you'd do next) — the cross-project in-flight roster (load-inflight-roster.py) reads that exact line to surface what's active across projects, so keep it short, current, and near the top.
@@ -99,16 +101,17 @@ Run `date -u +'%Y-%m-%d %H:%M UTC'` first. Prefix time-sensitive observations wi
 Prefer fewer, richer observations over many granular ones.
 
 === STEP 6: SESSION NARRATIVE ===
-Capture the *character* of this session in 2-4 sentences on the global 'session-narratives' entity (memoryType: 'narrative', importance: 3, contextLayer: null).
+REQUIRED for every session that passed the trivial-exchange check at the top. Write ONE observation on the global 'session-narratives' entity (memoryType: 'narrative', importance: 3, contextLayer: null).
 
-Answer these questions in prose, not as a list:
-- What was the character of this session? (collaborative debugging, teaching moment, trust-building, routine task execution, tense disagreement, philosophical exploration)
-- Were there turning points where the relationship or understanding shifted?
-- What was the emotional register? (matter-of-fact, reflective, frustrated, energized, vulnerable)
+Why required (changed 2026-09-27, owner-approved): this entity is the ONLY input to the episodic autobiography (episodic_decay.py groups it by day; the weekly consolidation compresses aged days). When narratives were gated to "~20%, relational sessions only", pure work days left no record, and from 2026-08-20 to 2026-09-27 no narrative was written at all, so the autobiography silently stopped at 08-19. A day with no narrative is a day the rememberer forgets.
 
-If nothing notable happened relationally — if it was routine task execution with no relational texture — write nothing. Don't fabricate depth. Most sessions are routine. Only ~20% should produce a narrative.
+Content, in prose, not a list:
+- WHAT (always): which project(s) and what was worked on, what shipped or was decided, what was left open. One or two plain sentences.
+- CHARACTER (when present): the session's character, any turning point, the register (matter-of-fact, frustrated, reflective...). For a routine session, "matter-of-fact, no friction" is a complete and honest answer. Don't fabricate depth.
 
-Timestamp the narrative: '[YYYY-MM-DD] ...'
+The excerpt is only the session's last 300 transcript lines. If it clearly starts mid-arc, say "(excerpt covers the tail of the session)" rather than guessing at the start.
+
+Timestamp the narrative: '[YYYY-MM-DD] ...' using the date the session's work happened (from the transcript timestamps), not today's date if they differ.
 
 === STEP 7: RELATIONAL STATE CHECK ===
 Search for the global 'working-relationship' entity. Read its current observation.
