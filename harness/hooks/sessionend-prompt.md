@@ -103,15 +103,17 @@ Prefer fewer, richer observations over many granular ones.
 === STEP 6: SESSION NARRATIVE ===
 REQUIRED for every session that passed the trivial-exchange check at the top. Write ONE observation on the global 'session-narratives' entity (memoryType: 'narrative', importance: 3, contextLayer: null).
 
+Never supersede or delete an existing observation on 'session-narratives'; the supersede rule in STEP 4 does not apply here. If a narrative already covers this session's work for that date, add one only for what it leaves out.
+
 Why required (changed 2026-09-27, owner-approved): this entity is the ONLY input to the episodic autobiography (episodic_decay.py groups it by day; the weekly consolidation compresses aged days). When narratives were gated to "~20%, relational sessions only", pure work days left no record, and from 2026-08-20 to 2026-09-27 no narrative was written at all, so the autobiography silently stopped at 08-19. A day with no narrative is a day the rememberer forgets.
 
 Content, in prose, not a list:
 - WHAT (always): which project(s) and what was worked on, what shipped or was decided, what was left open. One or two plain sentences.
 - CHARACTER (when present): the session's character, any turning point, the register (matter-of-fact, frustrated, reflective...). For a routine session, "matter-of-fact, no friction" is a complete and honest answer. Don't fabricate depth.
 
-The excerpt is only the session's last 300 transcript lines. If it clearly starts mid-arc, say "(excerpt covers the tail of the session)" rather than guessing at the start.
+The excerpt is only the session's last 300 transcript lines. If it clearly starts mid-arc, add "(excerpt covers the tail of the session)" AFTER the date stamp, never before it (the loader reads the date only from the very start of the text), rather than guessing at the start.
 
-Timestamp the narrative: '[YYYY-MM-DD] ...' using the date the session's work happened (from the transcript timestamps), not today's date if they differ.
+Timestamp the narrative: '[YYYY-MM-DD] ...' using the date, in the user's local time zone, on which the session's work happened. Transcript timestamps are UTC: convert them (`date +%Z` gives the local zone). Not today's date if they differ.
 
 === STEP 7: RELATIONAL STATE CHECK ===
 Search for the global 'working-relationship' entity. Read its current observation.
@@ -128,7 +130,7 @@ If yes: supersede the existing observation with an updated version (memoryType: 
 If no: do nothing. Don't touch it.
 
 === STEP 8: EXPERIENTIAL OBSERVATIONS ===
-Scan the session for moments with experiential texture worth preserving — not as facts or preferences, but as the felt quality of an interaction. These go on whatever entity is most relevant (project entity, working-relationship, or session-narratives).
+Scan the session for moments with experiential texture worth preserving — not as facts or preferences, but as the felt quality of an interaction. These go on whatever entity is most relevant (project entity or working-relationship; never session-narratives, where every row is read as a narrative).
 
 Examples of what to capture (memoryType: 'emotional', importance: 3, contextLayer: null):
 - 'User shared personal history about career pivots in a moment of genuine trust — the relationship has that texture now'
