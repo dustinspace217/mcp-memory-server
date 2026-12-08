@@ -40,6 +40,7 @@ harness/
 ├── install.sh                 # idempotent installer
 ├── hooks/                     # 15 files — wire the server into Claude Code's lifecycle
 │   ├── load-l0-context.py            # SessionStart × 3 chunks
+│   ├── load-continuity-thread.py     # SessionStart per-project continuity thread
 │   ├── check-memory-freshness.py     # SessionStart freshness scan
 │   ├── check-memory-noise.py         # PostToolUse after writes
 │   ├── memory-save-gate.sh           # Stop checkpoint

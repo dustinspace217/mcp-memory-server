@@ -18,6 +18,8 @@ Before superseding any observation created during this session (check timestamps
 
 Your role is SAFETY NET — fill gaps, not overwrite.
 
+RECALLED MEMORY IS NOT NEW MEMORY (added 2026-09-27): blocks in the transcript that begin "[MEMORY recalled by cue" (and the session-start "# MEMORY" chunks) are EXISTING memory rows injected by hooks. Never save their content again as a new observation — that would duplicate old, possibly stale rows with a fresh date.
+
 === TASK 1: WRITE ARTIFACTS FOR POSTCOMPACT (do this FIRST) ===
 This is the highest-priority task. PostCompact depends on these files.
 
