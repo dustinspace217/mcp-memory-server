@@ -43,11 +43,25 @@ ERA_DAYS = 30
 # Narratives are authored with a leading [YYYY-MM-DD] (the session's date); that is the
 # day the work happened, which is what we group on (created_at is the write time, often
 # the next day after a late session). A replayed session-end save starts with "[replay] "
-# BEFORE its date, so this pattern does not match it and it is filed under the day it was
-# written. That is deliberate: filing replays under the date they name was tried on
-# 2026-11-30 and withdrawn in review, because about 227 existing replays would have moved
-# onto days whose stored text was already written.
+# BEFORE its date, so _DATE_RE does not match it.
+#
+# Replays (issue #110): a replay is the session-end save of a session whose live save
+# never completed (machine shut down, usage limit), so it narrates work from an earlier
+# day. Filed under the day it was WRITTEN, it lands among other days' work; by
+# 2026-12-09 replays were 519 of the 821 narratives, and many daily gists opened with
+# "mostly re-tellings". Filing EVERY replay under its named day was tried on 2026-11-30
+# and withdrawn in review, because the ~227 existing replays then would all have moved
+# onto days whose compressed text was already written. So the change is gated by write
+# time: a replay written at or after REPLAY_BY_WORK_DAY_SINCE is filed under the day it
+# names; every older replay stays exactly where it was. A new replay for a day that is
+# already compressed is the ordinary late-narrative case (plan_work re-compresses that
+# day at the next weekly run).
 _DATE_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2})")
+_REPLAY_RE = re.compile(r"\[replay\] \[(\d{4}-\d{2}-\d{2})")
+# Server-format UTC time (see SERVER_TIME_RE) when replay filing switched: 2026-12-09,
+# 06:00 Pacific, just after the change was written. Compared as plain text, which is
+# safe only for created_at values that pass SERVER_TIME_RE.
+REPLAY_BY_WORK_DAY_SINCE = "2026-12-09T14:00:00.000Z"
 # Bare YYYY-MM-DD (no leading bracket) — used to validate the created_at fallback slice.
 # _DATE_RE can't do this: it requires a leading '[', which the created_at slice lacks.
 _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}$")
@@ -64,16 +78,29 @@ def _day_of(content, created_at):
     undated narrative with a null/odd created_at), return the sentinel '0000-00-00'
     rather than '' — an empty day key produced a malformed '### · FRESH' header and a
     phantom day that never aged (QA adversarial CASE 1). The sentinel is visibly bogus,
-    sorts last, and routes the same as any unparseable date."""
-    m = _DATE_RE.match(content.strip())
+    sorts last, and routes the same as any unparseable date.
+    A "[replay] [YYYY-MM-DD]" narrative uses its named date only when it was written
+    at or after REPLAY_BY_WORK_DAY_SINCE (see the comment above _DATE_RE); older
+    replays, and replays whose created_at is not server-format, keep the write date."""
+    text = content.strip()
+    m = _DATE_RE.match(text)
     if m:
         return m.group(1)
+    r = _REPLAY_RE.match(text)
+    if (r and SERVER_TIME_RE.match(created_at or "")
+            and created_at >= REPLAY_BY_WORK_DAY_SINCE):
+        return r.group(1)
     ca = (created_at or "")[:10]
     return ca if _DATE_ONLY.match(ca) else "0000-00-00"
 
 
 def load_session_narratives(conn):
-    """Return [(day, content, created_at)] for ACTIVE session-narratives observations."""
+    """Return [(day, content, created_at)] for ACTIVE session-narratives observations.
+
+    Rows explicitly typed as something other than 'narrative' are skipped (issue #110):
+    save agents have filed system facts on this entity, and every row read here is
+    shown as part of a day's narrative. Untyped (NULL) rows are KEPT, because some real
+    narratives are written without a type (two of the newest, 2026-12-08/09)."""
     cur = conn.cursor()
     rows = cur.execute(
         """SELECT o.content, o.created_at
@@ -81,6 +108,7 @@ def load_session_narratives(conn):
            WHERE e.name = 'session-narratives'
              AND (o.superseded_at IS NULL OR o.superseded_at = '')
              AND (o.tombstoned_at IS NULL OR o.tombstoned_at = '')
+             AND (o.memory_type IS NULL OR o.memory_type = 'narrative')
            ORDER BY o.created_at ASC""").fetchall()
     return [(_day_of(c, ca), c, ca) for c, ca in rows]
 

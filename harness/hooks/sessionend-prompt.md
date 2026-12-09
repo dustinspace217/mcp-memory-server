@@ -101,7 +101,7 @@ Run `date -u +'%Y-%m-%d %H:%M UTC'` first. Prefix time-sensitive observations wi
 Prefer fewer, richer observations over many granular ones.
 
 === STEP 6: SESSION NARRATIVE ===
-REQUIRED for every session that passed the trivial-exchange check at the top. Write ONE observation on the global 'session-narratives' entity (memoryType: 'narrative', importance: 3, contextLayer: null).
+REQUIRED for every session that passed the trivial-exchange check at the top. Write ONE observation on the global 'session-narratives' entity (memoryType: 'narrative', importance: 3, contextLayer: null). Nothing else goes on this entity: a system fact or discovery belongs on its own entity, and the loader ignores any row here typed as anything other than 'narrative'.
 
 Never supersede or delete an existing observation on 'session-narratives'; the supersede rule in STEP 4 does not apply here. Before writing, use search_nodes to look in the 'session-narratives' entity's observations for the narrative's local date (the [YYYY-MM-DD] stamp set below, not STEP 5's UTC date). If a narrative there already covers all of this session's work, write nothing more (the one exception to REQUIRED above); if it covers part, add one only for what it leaves out.
 

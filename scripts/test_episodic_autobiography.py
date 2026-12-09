@@ -78,7 +78,7 @@ def build_synthetic_db(extra_narr=None, extra_store=None):
     conn.executescript("""
         CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT, superseded_at TEXT, tombstoned_at TEXT);
         CREATE TABLE observations (id INTEGER PRIMARY KEY, entity_id INTEGER, content TEXT,
-            created_at TEXT, superseded_at TEXT, tombstoned_at TEXT);
+            created_at TEXT, superseded_at TEXT, tombstoned_at TEXT, memory_type TEXT);
         INSERT INTO entities (id, name) VALUES (1, 'session-narratives'), (2, 'episodic-autobiography');
     """)
 
@@ -285,11 +285,45 @@ def test_decay_date_edges():
     check("first gist day", ed.tier_for(_day(ed.FRESH_DAYS), NOW) == "gist")
     check("last gist day", ed.tier_for(_day(ed.ERA_DAYS - 1), NOW) == "gist")
     check("first era day", ed.tier_for(_day(ed.ERA_DAYS), NOW) == "era")
-    # A replayed save ("[replay] [date] ...") is filed under the day it was WRITTEN, on
-    # purpose. Filing it under the date it names was tried on 2026-11-30 and withdrawn in
-    # review: about 227 old replays would have moved onto days already compressed.
-    check("_day_of files a [replay] narrative under its write date",
-          ed._day_of("[replay] [2026-05-01] x", "2026-06-10T00:00:00Z") == "2026-06-10")
+    # Replays (issue #110): a replay written BEFORE the switch keeps its write date, so
+    # the old replays stay put (filing them all by named date was withdrawn on
+    # 2026-11-30); one written at or after the switch is filed under the day it names.
+    since = ed.REPLAY_BY_WORK_DAY_SINCE
+    check("_day_of keeps an old [replay] under its write date",
+          ed._day_of("[replay] [2026-05-01] x", "2026-06-10T00:00:00.000Z") == "2026-06-10")
+    check("_day_of files a [replay] written AT the switch under its named date",
+          ed._day_of("[replay] [2026-12-05] x", since) == "2026-12-05")
+    check("_day_of files a [replay] written after the switch under its named date",
+          ed._day_of("[replay] [2026-12-05] x", "2026-12-20T03:00:00.000Z") == "2026-12-05")
+    check("_day_of keeps a [replay] written 1 ms before the switch under its write date",
+          ed._day_of("[replay] [2026-12-05] x", "2026-12-09T13:59:59.999Z") == "2026-12-09")
+    # A created_at outside the server's fixed format cannot be compared as text
+    # ('unknown' would sort above every real time), so it never unlocks the named date.
+    check("_day_of ignores the named date when created_at is not server-format",
+          ed._day_of("[replay] [2026-12-05] x", "unknown") == "0000-00-00")
+    check("_day_of: the replay rule needs the exact '[replay] [' prefix",
+          ed._day_of("[replay][2026-12-05] x", "2026-12-20T03:00:00.000Z") == "2026-12-20")
+
+
+def test_load_skips_non_narrative_types():
+    """Issue #110: rows typed as something other than 'narrative' (save agents have
+    filed system facts here) are not read as narratives; untyped rows still are,
+    because real narratives have been written without a type."""
+    conn = build_synthetic_db()
+    rows = [("[2026-12-03] SYSTEM FACT: swap is a btrfs subvolume", "fact"),
+            ("[2026-12-07] untyped real narrative", None),
+            ("[2026-12-08] typed narrative", "narrative")]
+    for content, mtype in rows:
+        conn.execute("INSERT INTO observations (entity_id, content, created_at, memory_type)"
+                     " VALUES (1, ?, '2026-12-09T04:00:00.000Z', ?)", (content, mtype))
+    got = [c for _, c, _ in ed.load_session_narratives(conn)]
+    check("loader skips a 'fact'-typed row on session-narratives",
+          not any("SYSTEM FACT" in c for c in got))
+    check("loader keeps an untyped (NULL) narrative", "[2026-12-07] untyped real narrative" in got)
+    check("loader keeps a 'narrative'-typed row", "[2026-12-08] typed narrative" in got)
+    # Control: the fixture's own untyped rows (4 of them) must all still load, or the
+    # filter dropped more than the one fact row.
+    check("loader keeps every fixture row (4 untyped + 2 kept above)", len(got) == 6)
 
 
 # ── Part 3 — the load hook (pure functions) ─────────────────────────────────────
@@ -477,7 +511,8 @@ if __name__ == "__main__":
     for t in (test_format_roundtrip, test_read_stored_malformed, test_plan_work,
               test_plan_work_era_create, test_plan_work_zombie_fresh, test_load_view,
               test_load_view_to_render_horizon, test_plan_work_late_narrative_on_stored_day,
-              test_format_plan_render, test_decay_date_edges, test_plan_chunks_basic,
+              test_format_plan_render, test_decay_date_edges,
+              test_load_skips_non_narrative_types, test_plan_chunks_basic,
               test_plan_chunks_oversized_truncation, test_render_blocks_flags,
               test_hook_overflow_warning, test_hook_empty_view, test_hook_import_unavailable,
               test_warn_if_slow, test_live_hook_smoke):

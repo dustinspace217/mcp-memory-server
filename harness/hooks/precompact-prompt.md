@@ -65,6 +65,7 @@ Steps:
    'fact'. Untyped observations are invisible to every memoryType-filtered query. (Added
    2026-07-02: audit found 798 null-typed observations, outgrowing consolidation.)
 6. Before adding, check if an existing observation covers the same topic — supersede stale observations, but respect the IN-SESSION MEMORY PROTECTION rule above.
+7. Never write to the 'session-narratives' entity, for any memoryType: the session-end save owns it, and every row there is read as a day's narrative (an extra or UTC-dated row lands in the wrong day). Experiential notes from TASK 3 go on the project entity or 'working-relationship'.
 
 === TASK 3: EXPERIENTIAL + INTROSPECTIVE OBSERVATIONS ===
 Scan for moments with experiential texture worth preserving. But check first whether the in-session Claude already saved richer observations for the same moments. If it did, leave them alone (it had full context; you have only a transcript).
