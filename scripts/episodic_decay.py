@@ -61,6 +61,12 @@ _REPLAY_RE = re.compile(r"\[replay\] \[(\d{4}-\d{2}-\d{2})")
 # Server-format UTC time (see SERVER_TIME_RE) when replay filing switched: 2026-12-09,
 # 06:00 Pacific, just after the change was written. Compared as plain text, which is
 # safe only for created_at values that pass SERVER_TIME_RE.
+# Two limits, both accepted (QA 2026-12-09): (1) the value is the ORIGIN database's
+# switch time. A deployment that adopts this code later and already has replays written
+# after it, filed and compressed under their write days, should set this constant to its
+# own upgrade time, or those replays move. (2) The cutoff keys on created_at, which a
+# supersede resets; superseding an old replay would move it. The save prompts forbid
+# superseding on session-narratives, so only a manual repair reaches this.
 REPLAY_BY_WORK_DAY_SINCE = "2026-12-09T14:00:00.000Z"
 # Bare YYYY-MM-DD (no leading bracket) — used to validate the created_at fallback slice.
 # _DATE_RE can't do this: it requires a leading '[', which the created_at slice lacks.
@@ -99,16 +105,20 @@ def load_session_narratives(conn):
 
     Rows explicitly typed as something other than 'narrative' are skipped (issue #110):
     save agents have filed system facts on this entity, and every row read here is
-    shown as part of a day's narrative. Untyped (NULL) rows are KEPT, because some real
-    narratives are written without a type (two of the newest, 2026-12-08/09)."""
+    shown as part of a day's narrative. Untyped rows (NULL or '') are KEPT, because some
+    real narratives are written without a type (two of the newest, 2026-12-08/09).
+    A soft-deleted session-narratives entity supplies nothing, matching read_stored in
+    episodic_autobiography.py (QA 2026-12-09 XFK-4)."""
     cur = conn.cursor()
     rows = cur.execute(
         """SELECT o.content, o.created_at
            FROM observations o JOIN entities e ON o.entity_id = e.id
            WHERE e.name = 'session-narratives'
+             AND (e.superseded_at IS NULL OR e.superseded_at = '')
+             AND (e.tombstoned_at IS NULL OR e.tombstoned_at = '')
              AND (o.superseded_at IS NULL OR o.superseded_at = '')
              AND (o.tombstoned_at IS NULL OR o.tombstoned_at = '')
-             AND (o.memory_type IS NULL OR o.memory_type = 'narrative')
+             AND (o.memory_type IS NULL OR o.memory_type IN ('', 'narrative'))
            ORDER BY o.created_at ASC""").fetchall()
     return [(_day_of(c, ca), c, ca) for c, ca in rows]
 

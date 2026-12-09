@@ -64,7 +64,8 @@ harness/
 ├── scripts/
 │   └── run-consolidation.sh           # weekly consolidation runner (systemd timer)
 ├── tests/
-│   └── test-retry-queue.sh            # sandboxed queue mechanics + producer tests
+│   ├── test-retry-queue.sh            # sandboxed queue mechanics + producer tests
+│   └── test-check-sync.sh             # check-sync.sh, paths.sh and the pre-push hook
 ├── settings/
 │   ├── settings.hooks.example.json    # hooks block to merge into ~/.claude/settings.json
 │   ├── mcp-registration.example.json  # entry to merge into ~/.claude.json mcpServers
@@ -155,14 +156,14 @@ cd /path/to/mcp-memory-server
 harness/check-sync.sh     # lists every hook whose deployed copy differs (exit 1), or SYNC (exit 0)
 ```
 
-`check-sync.sh` applies the same path rewrite `install.sh` uses (`harness/paths.sh`), then compares byte for byte, so it works on any machine. For each file it lists, compare the two copies before copying either way (`~/.claude/hooks/<name>` is the deployed one), copy the newer over the older, re-run until it prints SYNC, and commit. Skills are not covered by the check; re-copy them by hand:
+`check-sync.sh` applies the same path rewrite `install.sh` uses (`harness/paths.sh`), then compares byte for byte, so it works on any machine. `check-sync.sh --ref <commit>` checks a commit instead of the working tree. For each file it lists, compare the two copies before copying either way (`~/.claude/hooks/<name>` is the deployed one), copy the newer over the older, re-run until it prints SYNC, and commit. Copy a deployed file into the repo only on the source machine: anywhere else the deployed copy carries that machine's paths, which would then be published. Skills are not covered by the check; re-copy them by hand:
 
 ```bash
 cp ~/.claude/skills/audit-memory/SKILL.md harness/skills/audit-memory/
 cp ~/.claude/skills/checkpoint/SKILL.md harness/skills/checkpoint/
 ```
 
-On the source machine, `git config core.hooksPath .githooks` makes every `git push` run the check first and refuse while anything differs (`git push --no-verify` overrides once). Tests: `bash harness/tests/test-check-sync.sh`.
+On the source machine, install the push check by copying it into the clone's own hooks folder: `cp .githooks/pre-push .git/hooks/pre-push`. Every `git push` then checks each pushed commit (not the working tree) and refuses while its hooks differ from the deployed copies, and scans the pushed commits with gitleaks when it is installed (`git push --no-verify` overrides once). Do not use `git config core.hooksPath .githooks` instead: then any branch you check out, such as a contributor's pull request, supplies its own hooks and runs them on your machine. A copied hook does not update itself; copy it again after `.githooks/pre-push` changes. Tests: `bash harness/tests/test-check-sync.sh`.
 
 The next person to run `install.sh` (including you on another machine) gets the update.
 

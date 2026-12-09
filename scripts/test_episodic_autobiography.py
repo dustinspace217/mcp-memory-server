@@ -212,6 +212,15 @@ def test_plan_work_late_narrative_on_stored_day():
           item.get("action") == "recompress")
     check("the queued day carries both narratives as source", len(item.get("raw", [])) == 2)
     conn.close()
+    # QA 2026-12-09 TA-7: a replay written after the switch and naming a stored day takes
+    # the same late-narrative path (filed under its named day, so the day re-queues).
+    conn = build_synthetic_db(extra_narr=[(None, f"[replay] [{_day(GIST_B)}] replayed save",
+                                           ed.REPLAY_BY_WORK_DAY_SINCE)])
+    work, _orphans, _ = ea.plan_work(conn, now=NOW)
+    item = {w["day"]: w for w in work}.get(_day(GIST_B), {})
+    check("a post-switch replay naming a stored day re-queues that day",
+          item.get("action") == "recompress" and len(item.get("raw", [])) == 2)
+    conn.close()
     # The same narrative saved BEFORE the entry was written changes nothing.
     conn = build_synthetic_db(extra_narr=[(_day(GIST_B), "early save for a stored day",
                                            "2026-06-17T09:00:00.000Z")])
@@ -303,6 +312,17 @@ def test_decay_date_edges():
           ed._day_of("[replay] [2026-12-05] x", "unknown") == "0000-00-00")
     check("_day_of: the replay rule needs the exact '[replay] [' prefix",
           ed._day_of("[replay][2026-12-05] x", "2026-12-20T03:00:00.000Z") == "2026-12-20")
+    # QA 2026-12-09 TA-7: cases the first round left open.
+    check("_day_of: a replay with no created_at returns the sentinel (no TypeError)",
+          ed._day_of("[replay] [2026-12-05] x", None) == "0000-00-00")
+    check("_day_of: leading whitespace before a post-switch replay is ignored",
+          ed._day_of("  [replay] [2026-12-05] x", "2026-12-20T03:00:00.000Z") == "2026-12-05")
+    check("_day_of: '[replay] [date]' later in the text does not count (start only)",
+          ed._day_of("note [replay] [2026-12-05] x", "2026-12-20T03:00:00.000Z") == "2026-12-20")
+    check("_day_of: a created_at without milliseconds is not server-format",
+          ed._day_of("[replay] [2026-12-05] x", "2026-12-20T03:00:00Z") == "2026-12-20")
+    check("_day_of: a date-range replay files under the range's first day",
+          ed._day_of("[replay] [2026-12-05/12-06] x", "2026-12-20T03:00:00.000Z") == "2026-12-05")
 
 
 def test_load_skips_non_narrative_types():
@@ -311,6 +331,8 @@ def test_load_skips_non_narrative_types():
     because real narratives have been written without a type."""
     conn = build_synthetic_db()
     rows = [("[2026-12-03] SYSTEM FACT: swap is a btrfs subvolume", "fact"),
+            ("[2026-12-04] experiential note", "emotional"),
+            ("[2026-12-06] empty-typed narrative", ""),
             ("[2026-12-07] untyped real narrative", None),
             ("[2026-12-08] typed narrative", "narrative")]
     for content, mtype in rows:
@@ -319,11 +341,17 @@ def test_load_skips_non_narrative_types():
     got = [c for _, c, _ in ed.load_session_narratives(conn)]
     check("loader skips a 'fact'-typed row on session-narratives",
           not any("SYSTEM FACT" in c for c in got))
+    check("loader skips an 'emotional'-typed row", "[2026-12-04] experiential note" not in got)
+    check("loader keeps an empty-typed ('') narrative", "[2026-12-06] empty-typed narrative" in got)
     check("loader keeps an untyped (NULL) narrative", "[2026-12-07] untyped real narrative" in got)
     check("loader keeps a 'narrative'-typed row", "[2026-12-08] typed narrative" in got)
     # Control: the fixture's own untyped rows (4 of them) must all still load, or the
-    # filter dropped more than the one fact row.
-    check("loader keeps every fixture row (4 untyped + 2 kept above)", len(got) == 6)
+    # filter dropped more than the two non-narrative rows.
+    check("loader keeps every fixture row (4 untyped + 3 kept above)", len(got) == 7)
+    # QA 2026-12-09 XFK-4: a soft-deleted entity supplies nothing.
+    conn.execute("UPDATE entities SET superseded_at = '2026-12-09T05:00:00.000Z' WHERE id = 1")
+    check("loader reads nothing from a soft-deleted session-narratives entity",
+          ed.load_session_narratives(conn) == [])
 
 
 # ── Part 3 — the load hook (pure functions) ─────────────────────────────────────

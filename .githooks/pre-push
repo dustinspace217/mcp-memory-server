@@ -1,19 +1,76 @@
 #!/usr/bin/env bash
-# .githooks/pre-push — block a push while the published harness hooks differ
-# from the deployed copies on this machine (issue #108).
+# .githooks/pre-push — before a push, for every commit being pushed: (1) block
+# if its harness hooks differ from the copies deployed on this machine
+# (issue #108), and (2) scan the commits being published for secrets.
 #
-# Enabled per clone with: git config core.hooksPath .githooks
-# (a local setting; clones that never run it are unaffected).
+# Install on the origin clone by COPYING this file into the clone's local
+# hooks folder (from the repo root: cp .githooks/pre-push .git/hooks/pre-push).
+# Do not point core.hooksPath at .githooks: then any branch you check out
+# (a contributor's PR, say) would supply its own hooks and run them on your
+# machine (QA 2026-12-09 SA-1). A copied hook does not update itself; re-copy
+# after this file changes.
 # Override once, deliberately: git push --no-verify
 #
-# git passes the remote name and URL as arguments and the refs on stdin; this
-# hook needs neither, so both are intentionally ignored.
+# Receives: git passes the remote name and URL as $1/$2 (unused) and one line
+# per ref on stdin: "<local ref> <local sha> <remote ref> <remote sha>".
+# Returns: 0 to allow the push, 1 to block it.
+#
+# Why committed content (QA 2026-12-09 CR-1/XFA-1): checking the working tree
+# let a drifted commit through whenever the tree had been fixed but not
+# committed. check-sync.sh --ref reads the commit itself.
+# Why a secret scan here (SA-2): the sync gate asks for deployed (private)
+# hooks to be copied into this public repo, so the push is the last point to
+# catch something private. gitleaks missing = a warning on every push, not a
+# block (the drift check still runs).
+#
+# Residual risk, accepted: the hook runs harness/check-sync.sh from the working
+# tree, so a branch you have checked out controls that script at push time.
+# Push only branches you have reviewed.
 
+set -uo pipefail
+
+zero="0000000000000000000000000000000000000000"
 repo_root="$(git rev-parse --show-toplevel)" || exit 1
-if ! "$repo_root/harness/check-sync.sh"; then
-	echo
-	echo "pre-push: blocked. The repo's harness hooks differ from the deployed copies above."
-	echo "Compare each pair, copy the newer one over the older, commit, then push again."
-	echo "(Override deliberately with: git push --no-verify)"
+check="$repo_root/harness/check-sync.sh"
+if [[ ! -x "$check" ]]; then
+	echo "pre-push: blocked. $check is missing or not executable, so the drift check could not run."
 	exit 1
 fi
+
+status=0
+# Bounded by the refs in this push (git sends one line per ref).
+while read -r local_ref local_sha _ remote_sha; do
+	[[ -n "${local_sha:-}" ]] || continue
+	[[ "$local_sha" == "$zero" ]] && continue   # deleting a remote branch: nothing to check
+
+	"$check" --ref "$local_sha"
+	code=$?
+	if [[ $code -eq 1 ]]; then
+		echo "pre-push: blocked. $local_ref ($local_sha) has harness hooks that differ from the deployed copies above."
+		echo "Compare each pair, copy the newer over the older, commit, then push again."
+		status=1
+	elif [[ $code -ne 0 ]]; then
+		echo "pre-push: blocked. The drift check could not run for $local_ref (exit $code)."
+		status=1
+	fi
+
+	if command -v gitleaks >/dev/null 2>&1; then
+		if [[ "$remote_sha" == "$zero" ]]; then
+			range="$local_sha --not --remotes"   # new branch: only commits not on any remote
+		else
+			range="$remote_sha..$local_sha"
+		fi
+		if ! gitleaks git "$repo_root" --log-opts="$range" --no-banner --redact >/dev/null 2>&1; then
+			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($range)."
+			echo "Run: gitleaks git . --log-opts=\"$range\" --redact"
+			status=1
+		fi
+	else
+		echo "pre-push: WARNING: gitleaks is not installed, so the pushed commits were not scanned for secrets."
+	fi
+done
+
+if [[ $status -ne 0 ]]; then
+	echo "(Override deliberately with: git push --no-verify)"
+fi
+exit $status

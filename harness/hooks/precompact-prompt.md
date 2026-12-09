@@ -64,10 +64,16 @@ Steps:
    introspective, emotional, narrative, relational, feedback; if genuinely none fits, use
    'fact'. Untyped observations are invisible to every memoryType-filtered query. (Added
    2026-07-02: audit found 798 null-typed observations, outgrowing consolidation.)
+   CALL SHAPE: memoryType, importance and contextLayer go in PARALLEL ARRAYS inside each
+   entity object, one entry per content: {entityName, contents: [..], memoryTypes: ['fact'],
+   importances: [3], contextLayers: [null]}. There is no singular memoryType / importance /
+   contextLayer field on add_observations; a wrongly-named field is dropped and the
+   observation is stored untyped.
 6. Before adding, check if an existing observation covers the same topic — supersede stale observations, but respect the IN-SESSION MEMORY PROTECTION rule above.
-7. Never write to the 'session-narratives' entity, for any memoryType: the session-end save owns it, and every row there is read as a day's narrative (an extra or UTC-dated row lands in the wrong day). Experiential notes from TASK 3 go on the project entity or 'working-relationship'.
 
 === TASK 3: EXPERIENTIAL + INTROSPECTIVE OBSERVATIONS ===
+Never write to the 'session-narratives' entity, in this task or any other, for any memoryType: the session-end save owns it, and every row there is read as a day's narrative (an extra or UTC-dated row lands in the wrong day). Experiential notes go on the project entity or 'working-relationship'.
+
 Scan for moments with experiential texture worth preserving. But check first whether the in-session Claude already saved richer observations for the same moments. If it did, leave them alone (it had full context; you have only a transcript).
 
 Good examples: personal disclosure, trust-building moments, conflict resolution, shifts in working dynamic, caught sycophancy patterns.

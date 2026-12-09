@@ -24,17 +24,38 @@ SRC_CLAUDE_HOME="/home/dustin/.claude"
 SRC_WORKSPACE_BASE="/home/dustin/Claude"
 SRC_AUDIT_STATE_DIR="/home/dustin/.local/state/claude-memory-audit"
 
-# substitute_paths <file> — print <file> to stdout with every origin path
-# rewritten to this machine's path. Receives a path to a repo copy; returns
-# the text that install.sh would write to the deployed location.
+# _sed_replacement <text> — print <text> escaped for the replacement side of a
+# sed s|||g expression. In a replacement, \ and & are special (& inserts the
+# matched text) and | is this script's delimiter, so each gets a backslash.
+# A newline cannot be escaped this way and would let the value add sed
+# commands, so it is refused (returns 1). Receives one env-supplied path.
+# Why (QA 2026-12-09 SA-5/XFK-5): a legal path containing & silently inserted
+# the origin path, and check-sync applied the same wrong rewrite, so it
+# reported SYNC over a mis-installed path.
+_sed_replacement() {
+	if [[ "$1" == *$'\n'* ]]; then
+		echo "paths.sh: refusing a path that contains a newline" >&2
+		return 1
+	fi
+	printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+# substitute_paths [file] — print [file] (or stdin when no file is given) with
+# every origin path rewritten to this machine's path. Receives a repo copy;
+# returns the text that install.sh would write to the deployed location.
+# Returns non-zero if a configured path cannot be used (see _sed_replacement).
 # Order matters: the longest paths go first so substring matches don't
 # clobber each other. AUDIT_STATE_DIR shares a prefix with $HOME but not
 # with the others, and SRC_CLAUDE_HOME / SRC_WORKSPACE_BASE share the
 # /home/dustin/ prefix but are distinct.
 substitute_paths() {
+	local audit workspace home
+	audit="$(_sed_replacement "$AUDIT_STATE_DIR")" || return 1
+	workspace="$(_sed_replacement "$WORKSPACE_BASE")" || return 1
+	home="$(_sed_replacement "$CLAUDE_HOME")" || return 1
 	sed \
-		-e "s|$SRC_AUDIT_STATE_DIR|$AUDIT_STATE_DIR|g" \
-		-e "s|$SRC_WORKSPACE_BASE|$WORKSPACE_BASE|g" \
-		-e "s|$SRC_CLAUDE_HOME|$CLAUDE_HOME|g" \
-		"$1"
+		-e "s|$SRC_AUDIT_STATE_DIR|$audit|g" \
+		-e "s|$SRC_WORKSPACE_BASE|$workspace|g" \
+		-e "s|$SRC_CLAUDE_HOME|$home|g" \
+		"$@"
 }
