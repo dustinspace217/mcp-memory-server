@@ -23,19 +23,14 @@ set -euo pipefail
 # Configuration
 # -----------------------------------------------------------------------------
 
-CLAUDE_HOME="${CLAUDE_HOME:-$HOME/.claude}"
-WORKSPACE_BASE="${WORKSPACE_BASE:-$HOME/Claude}"
-AUDIT_STATE_DIR="${AUDIT_STATE_DIR:-$HOME/.local/state/claude-memory-audit}"
-
-# These were hardcoded into the hook scripts on the original installation.
-# The installer rewrites occurrences of these in the copies before placing
-# them under $CLAUDE_HOME/hooks/. The source files in harness/hooks/ are kept
-# verbatim so they remain a faithful record of what's deployed.
-SRC_CLAUDE_HOME="/home/dustin/.claude"
-SRC_WORKSPACE_BASE="/home/dustin/Claude"
-SRC_AUDIT_STATE_DIR="/home/dustin/.local/state/claude-memory-audit"
-
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# CLAUDE_HOME / WORKSPACE_BASE / AUDIT_STATE_DIR (env-overridable), the origin
+# SRC_* paths and substitute_paths() live in paths.sh, shared with
+# check-sync.sh so the two can never rewrite paths differently.
+# shellcheck source=SCRIPTDIR/paths.sh
+source "$HARNESS_DIR/paths.sh"
+
 REPO_ROOT="$(cd "$HARNESS_DIR/.." && pwd)"
 BACKUP_SUFFIX=".harness-bak.$(date +%Y%m%d-%H%M%S)"
 
@@ -181,15 +176,7 @@ install_file_with_substitution() {
 		[[ "$make_exec" == "1" ]] && say "  ${C_DIM}[dry-run] chmod +x $target${C_OFF}"
 		return
 	fi
-	# Order matters: do the longest paths first so substring matches don't
-	# clobber each other. AUDIT_STATE_DIR shares a prefix with $HOME but not
-	# with the others — and SRC_CLAUDE_HOME / SRC_WORKSPACE_BASE share the
-	# /home/dustin/ prefix but are distinct.
-	sed \
-		-e "s|$SRC_AUDIT_STATE_DIR|$AUDIT_STATE_DIR|g" \
-		-e "s|$SRC_WORKSPACE_BASE|$WORKSPACE_BASE|g" \
-		-e "s|$SRC_CLAUDE_HOME|$CLAUDE_HOME|g" \
-		"$src" > "$target"
+	substitute_paths "$src" > "$target"
 	if [[ "$make_exec" == "1" ]]; then
 		chmod +x "$target"
 	fi

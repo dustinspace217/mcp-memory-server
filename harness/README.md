@@ -38,7 +38,9 @@ Most users will accept the defaults. Override only if your Claude Code install l
 harness/
 ├── README.md                  # this file
 ├── install.sh                 # idempotent installer
-├── hooks/                     # 15 files — wire the server into Claude Code's lifecycle
+├── paths.sh                   # path mapping shared by install.sh and check-sync.sh
+├── check-sync.sh              # reports hooks whose deployed copy differs (see Updating)
+├── hooks/                     # 16 files — wire the server into Claude Code's lifecycle
 │   ├── load-l0-context.py            # SessionStart × 3 chunks
 │   ├── load-continuity-thread.py     # SessionStart per-project continuity thread
 │   ├── check-memory-freshness.py     # SessionStart freshness scan
@@ -53,7 +55,9 @@ harness/
 │   ├── post-compact-agent.sh         # PostCompact orchestrator
 │   ├── memory-queue-lib.sh           # durable retry queue: enqueue helpers
 │   ├── memory-retry-worker.sh        # durable retry queue: systemd-timer worker
-│   └── test_check_memory_freshness.py
+│   ├── resume_gap.py                 # stale-resume detection used by both loaders
+│   ├── test_check_memory_freshness.py
+│   └── tests/test-resume-gap.py      # not installed
 ├── skills/
 │   ├── audit-memory/SKILL.md
 │   └── checkpoint/SKILL.md
@@ -144,17 +148,23 @@ In a new Claude Code session, the first system reminder should contain `# MEMORY
 
 ## Updating the harness
 
-If a hook is updated on the source machine, regenerate the harness by re-copying:
+If a hook is updated on the source machine, find what changed with:
 
 ```bash
 cd /path/to/mcp-memory-server
-cp ~/.claude/hooks/{load-l0-context.py,check-memory-freshness.py,check-memory-noise.py,memory-save-gate.sh,periodic-memory-check.sh,session-end-agent.sh,sessionend-prompt.md,pre-compact-agent.sh,precompact-prompt.md,post-compact-agent.sh,test_check_memory_freshness.py} harness/hooks/
-cp ~/.claude/skills/audit-memory/SKILL.md harness/skills/audit-memory/
-cp ~/.claude/skills/checkpoint/SKILL.md harness/skills/checkpoint/
-git diff harness/
+harness/check-sync.sh     # lists every hook whose deployed copy differs (exit 1), or SYNC (exit 0)
 ```
 
-Then commit. The next person to run `install.sh` (including you on another machine) gets the update.
+`check-sync.sh` applies the same path rewrite `install.sh` uses (`harness/paths.sh`), then compares byte for byte, so it works on any machine. For each file it lists, compare the two copies before copying either way (`~/.claude/hooks/<name>` is the deployed one), copy the newer over the older, re-run until it prints SYNC, and commit. Skills are not covered by the check; re-copy them by hand:
+
+```bash
+cp ~/.claude/skills/audit-memory/SKILL.md harness/skills/audit-memory/
+cp ~/.claude/skills/checkpoint/SKILL.md harness/skills/checkpoint/
+```
+
+On the source machine, `git config core.hooksPath .githooks` makes every `git push` run the check first and refuse while anything differs (`git push --no-verify` overrides once). Tests: `bash harness/tests/test-check-sync.sh`.
+
+The next person to run `install.sh` (including you on another machine) gets the update.
 
 ## Why bundle this with the server
 

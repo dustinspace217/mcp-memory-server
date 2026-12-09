@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# .githooks/pre-push — block a push while the published harness hooks differ
+# from the deployed copies on this machine (issue #108).
+#
+# Enabled per clone with: git config core.hooksPath .githooks
+# (a local setting; clones that never run it are unaffected).
+# Override once, deliberately: git push --no-verify
+#
+# git passes the remote name and URL as arguments and the refs on stdin; this
+# hook needs neither, so both are intentionally ignored.
+
+repo_root="$(git rev-parse --show-toplevel)" || exit 1
+if ! "$repo_root/harness/check-sync.sh"; then
+	echo
+	echo "pre-push: blocked. The repo's harness hooks differ from the deployed copies above."
+	echo "Compare each pair, copy the newer one over the older, commit, then push again."
+	echo "(Override deliberately with: git push --no-verify)"
+	exit 1
+fi
