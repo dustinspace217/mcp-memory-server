@@ -11,7 +11,8 @@
 # after this file changes.
 # Override once, deliberately: git push --no-verify
 #
-# Receives: git passes the remote name and URL as $1/$2 (unused) and one line
+# Receives: git passes the remote name and URL as $1/$2 ($1 scopes the secret
+# scan to commits that remote lacks; $2 is unused) and one line
 # per ref on stdin: "<local ref> <local sha> <remote ref> <remote sha>".
 # Returns: 0 to allow the push, 1 to block it.
 #
@@ -30,6 +31,7 @@
 set -uo pipefail
 
 zero="0000000000000000000000000000000000000000"
+remote_name="${1:-}"
 repo_root="$(git rev-parse --show-toplevel)" || exit 1
 check="$repo_root/harness/check-sync.sh"
 if [[ ! -x "$check" ]]; then
@@ -62,9 +64,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
 	if command -v gitleaks >/dev/null 2>&1; then
 		# New branch, or a remote tip this clone never fetched (a force-push over
-		# someone else's work): scan only what no remote has yet (FX-2).
+		# someone else's work): scan only what this remote lacks (FX-2).
 		if [[ "$remote_sha" == "$zero" ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
-			range="$local_sha --not --remotes"
+			# Only commits THIS remote lacks (QA WC-2): with --remotes alone, a commit
+			# another remote already has would skip the scan for this one.
+			range="$local_sha --not --remotes=$remote_name"
 		else
 			range="$remote_sha..$local_sha"
 		fi

@@ -192,7 +192,7 @@ else
 fi
 : > "$STUB_LOG"
 prepush "refs/heads/main $head_sha refs/heads/main 1111111111111111111111111111111111111111" >/dev/null 2>&1
-if grep -q -- "--log-opts=$head_sha --not --remotes" "$STUB_LOG"; then
+if grep -q -- "--log-opts=$head_sha --not --remotes=origin" "$STUB_LOG"; then
 	ok "pre-push: an unfetched remote tip falls back to --not --remotes"
 else
 	bad "pre-push: unfetched remote tip range wrong: $(cat "$STUB_LOG")"
