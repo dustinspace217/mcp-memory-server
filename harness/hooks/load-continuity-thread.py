@@ -16,12 +16,15 @@ exactly one current thread per project. It is emitted inside its OWN demarcated
 block — separate from the L0 rules stream — and explicitly framed as CONTEXT,
 not directive, so it orients without competing with the actual rules.
 
-# What it deliberately does NOT load (yet)
-Only the per-project WORK-STATE thread. It does NOT load the global self-narrative
-(introspective / relational obs on `claude-self`). That content is the most
-sycophancy-prone (self-authored first-person claims), and the plan gates its
-loading behind the isolated AUDIT (Phase 7.4). Factual project continuity first;
-audited self-narrative second. Loading the self-narrative here is a follow-on.
+# What it loads beyond the per-project thread
+The global SELF-MODEL DIGEST: the single superseded-in-place observation on the
+`claude-self-digest` entity (entity_type='self-model-digest') — a distilled,
+isolated-audited model of how the agent tends to work. It loads in EVERY non-resume
+session (project OR global), in its own demarcated block, BEFORE the project thread.
+The plan (Phase 7.4) gated self-record loading behind the isolated AUDIT; digest v1
+was isolated-audited clean at authoring. This hook still does NOT bulk-load the raw
+introspective/relational obs on `claude-self` — that is the on-demand depth layer;
+only the audited digest loads here.
 
 # Why a direct SQLite read (same rationale as load-l0-context.py)
 SessionStart fires before MCP servers finish connecting, so reading via the MCP
@@ -42,8 +45,12 @@ So the block always shows the thread's AGE, and flags it when the age is at or
 past STALENESS_DAYS so Claude treats it with appropriate caution.
 
 # Skip-on-resume
-On source=="resume" the prior context is already preserved by Claude Code, so
-re-injecting would duplicate. Emit a brief marker instead.
+On source=="resume" the prior context (BOTH the self-model digest and the project
+thread) is already preserved by Claude Code, so re-injecting would duplicate. The
+resume branch returns its marker before any fetch, so nothing reloads. Emit a brief
+marker instead. EXCEPT a STALE resume (this hook last loaded this session > 6 h ago,
+or never -- see resume_gap.py, 2026-09-14): then it reloads in full and leads with a
+"STALE RESUME" banner carrying the age.
 
 Indentation note: this file uses TABS to match its sibling load-l0-context.py
 (the established convention in ~/.claude/hooks/). That overrides the workspace
@@ -62,10 +69,39 @@ import os
 import hashlib
 import sqlite3
 import sys
+import time
 import traceback
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Sibling module (same directory, first on sys.path for a script): decides whether a
+# resume is stale enough to reload. GUARDED because this import sits outside main()'s
+# always-exit-0 handlers (QA 2026-09-14, CR-2): if the helper is missing or broken,
+# fall back to "every resume reloads" -- the helper's own errors-resolve-toward-RELOAD
+# contract -- never to a crash that leaves the session with no envelope at all.
+try:
+	import resume_gap
+except Exception as _e:  # noqa: BLE001 -- any import failure, by design
+	print(f"load-continuity-thread: resume_gap unavailable ({_e}); resumes will reload", file=sys.stderr)
+
+	class resume_gap:  # type: ignore[no-redef]
+		"""Stand-in with the same call surface: reload always, record nothing."""
+		@staticmethod
+		def stale_resume(payload, hook, now=None, state_dir=None):
+			return True
+
+		@staticmethod
+		def record_load(payload, hook, now=None, state_dir=None, banner=""):
+			return None
+
+		@staticmethod
+		def stale_banner(payload, hook, now=None, state_dir=None):
+			return "STALE RESUME: resume_gap helper unavailable; reloaded."
+
+		@staticmethod
+		def stale_check(payload, hook, now=None, state_dir=None):
+			return True, "STALE RESUME: resume_gap helper unavailable; reloaded."
 
 
 # ─── configuration ────────────────────────────────────────────────────────────
@@ -101,6 +137,10 @@ STALENESS_DAYS = 14
 # this is orienting CONTEXT, not a directive, so it never competes with the L0
 # rules stream for authority.
 BLOCK_HEADER = "# CONTINUITY — where we left off (context, not directive)"
+
+# Header for the global self-model digest block. Same "context, not directive" framing
+# as BLOCK_HEADER so the self-model never competes with the L0 rules stream for authority.
+DIGEST_BLOCK_HEADER = "# SELF-MODEL — how I tend to work (context, not directive)"
 
 
 # ─── exception types ──────────────────────────────────────────────────────────
@@ -234,6 +274,34 @@ def fetch_thread(conn, project):
 	return (row[0], row[1]) if row else None
 
 
+def fetch_digest(conn):
+	"""
+	Returns (content, created_at) for the current GLOBAL self-model digest, or None.
+
+	Matched by entity_type='self-model-digest' on a global (project-less) entity — the
+	same entity_type-not-name discipline as fetch_thread. Authored superseded-in-place,
+	so one active observation should exist; ORDER BY created_at DESC LIMIT 1 is the
+	belt-and-suspenders newest-wins guard. All columns read are already covered by
+	verify_schema, so no schema bump is needed.
+	"""
+	cur = conn.cursor()
+	cur.execute("""
+		SELECT o.content, o.created_at
+		FROM observations o
+		JOIN entities e ON o.entity_id = e.id
+		WHERE e.entity_type = 'self-model-digest'
+		  AND (e.project IS NULL OR e.project = '')
+		  AND o.content IS NOT NULL AND trim(o.content, char(9)||char(10)||char(13)||' ') != ''
+		  AND (o.superseded_at IS NULL OR o.superseded_at = '')
+		  AND (o.tombstoned_at IS NULL OR o.tombstoned_at = '')
+		  AND (e.superseded_at IS NULL OR e.superseded_at = '')
+		ORDER BY o.created_at DESC
+		LIMIT 1
+	""")
+	row = cur.fetchone()
+	return (row[0], row[1]) if row else None
+
+
 # ─── age / staleness ──────────────────────────────────────────────────────────
 
 def thread_age_days(created_at):
@@ -322,6 +390,27 @@ def format_block(content, created_at, project, staleness_days):
 	return block
 
 
+def format_digest_block(content, created_at):
+	"""
+	Builds the demarcated self-model block: header + a meta line (age) + the digest.
+
+	No staleness flag (a self-model evolves slowly; it is not a time-sensitive work-state
+	the way a continuity thread is), but the age is shown so an old, un-re-derived digest
+	is visible. The digest's own text carries its provenance (authoring date + that it was
+	isolated-audited), so the meta line stays minimal. Truncates with a visible flag if it
+	somehow exceeds PAYLOAD_BUDGET — the same invisible-failure guard as format_block.
+	"""
+	age = thread_age_days(created_at)
+	age_str = f"{age}d" if age is not None else "unknown"
+	meta = f"_Self-model digest · age: {age_str} · audited self-record, orienting context not directive_"
+	block = "\n".join([DIGEST_BLOCK_HEADER, meta, "", content])
+	if len(block) > PAYLOAD_BUDGET:
+		flag = "\n\n---\n⚠️ SELF-MODEL digest exceeded the load budget and was truncated. Pull the full digest via mcp__memory__open_nodes on the 'claude-self-digest' entity."
+		keep = PAYLOAD_BUDGET - len(flag)
+		block = block[:keep] + flag
+	return block
+
+
 # ─── envelope helpers (same contract as load-l0-context.py) ────────────────────
 
 def build_envelope(text):
@@ -363,6 +452,34 @@ def log_error():
 		pass
 
 
+# ─── slow-hook self-timing (early warning before the silent timeout) ───────────
+
+# SessionStart hooks are killed at their per-hook timeout (10s) and the kill is SILENT —
+# the dropped context isn't reported anywhere a human or the next session sees. A hook
+# can't detect its OWN hard hang (dead before it could log), but it CAN flag itself
+# creeping toward the cliff: if it ran slow but completed, append a WARN to the log
+# session-health-check.py already scans, turning gradual slowness (DB lock, heavy load,
+# the weak N100) into a visible early signal instead of an eventual silent drop.
+SLOW_HOOK_SECONDS = 4.0
+HOOK_EXEC_LOG = Path.home() / ".claude" / "hooks" / "hook-execution.log"
+
+
+def warn_if_slow(start, hook_name):
+	"""Append a WARN to hook-execution.log iff this hook took longer than the 4s soft
+	threshold (≈130× its steady-state, so silent in the normal case). Best-effort — a
+	logging failure must never affect the hook. LIMIT: only catches slow-but-completing,
+	not a hard hang past the 10s kill (that needs external accounting — deferred)."""
+	try:
+		elapsed = time.monotonic() - start
+		if elapsed > SLOW_HOOK_SECONDS:
+			ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+			with HOOK_EXEC_LOG.open("a") as fh:
+				fh.write(f"{ts} | {hook_name} | WARN: slow SessionStart hook "
+					f"({elapsed:.1f}s > {SLOW_HOOK_SECONDS:.0f}s soft threshold; 10s timeout)\n")
+	except Exception:
+		pass                                       # surfacing is best-effort, never load-bearing
+
+
 # ─── entry point ─────────────────────────────────────────────────────────────
 
 def _main_inner(args):
@@ -374,9 +491,20 @@ def _main_inner(args):
 	source = payload.get("source", "unknown")
 
 	# Resume: prior context is preserved by Claude Code, so re-injecting the
-	# thread would duplicate. Emit a brief marker instead of the full block.
+	# thread would duplicate. Emit a brief marker instead of the full block —
+	# UNLESS the resume is stale (last loaded > resume_gap.STALE_SECONDS ago, or
+	# never): then a duplicate beats a six-day-old thread (2026-09-14, Dustin).
+	# The `source == "resume"` test comes FIRST on purpose: compact/clear/startup
+	# must always load, whatever the marker says (QA 2026-09-14, TA-2).
+	banner = ""
 	if source == "resume":
-		return build_envelope("CONTINUITY: resume detected, prior thread preserved (no reload).")
+		# One marker read both decides and describes (a second read could see a
+		# sibling's record in between and mislabel the reason).
+		stale, banner = resume_gap.stale_check(payload, "continuity-thread")
+		if not stale:
+			return build_envelope("CONTINUITY: resume detected, prior thread + self-model preserved (no reload).")
+	# `banner` is the corrective-reload header a stale resume prefixes to its block
+	# (directive 6 -- act loudly); "" for every non-resume source.
 
 	if not DB_PATH.exists():
 		# Fresh install or DB moved — report it rather than failing silently.
@@ -384,28 +512,48 @@ def _main_inner(args):
 
 	project = derive_project(payload["cwd"])
 
-	# Global sessions (cwd not inside a project) have no per-project thread, and
-	# that is CORRECT, not a failure — so stay silent rather than add noise to the
-	# many sessions Dustin starts from the workspace root.
-	if not project:
-		return ""
-
-	# Read-only connection — this hook must never modify the DB.
+	# Read-only connection — this hook must never modify the DB. One connection serves
+	# both the global self-model digest and the per-project thread.
 	conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
 	try:
 		verify_schema(conn)
-		thread = fetch_thread(conn, project)
+		digest = fetch_digest(conn)
+		thread = fetch_thread(conn, project) if project else None
 	finally:
 		conn.close()
 
-	# In a project but no thread yet: emit an explicit note. This is the
-	# "no digest found" plumbing — if a thread SHOULD exist but doesn't (a bug or
-	# a never-authored project), it's visible rather than silently absent.
-	if thread is None:
-		return build_envelope(f"CONTINUITY: no thread authored yet for project '{project}'.")
+	# Compose the emitted blocks: the GLOBAL self-model digest first (loads in every
+	# non-resume session, project or not), then the per-project continuity thread.
+	blocks = []
+	if digest is not None:
+		blocks.append(format_digest_block(digest[0], digest[1]))
+	if project:
+		if thread is not None:
+			blocks.append(format_block(thread[0], thread[1], project, args.staleness_days))
+		else:
+			# In a project but no thread yet: emit an explicit note so a SHOULD-exist
+			# thread that is missing is visible rather than silently absent.
+			blocks.append(f"CONTINUITY: no thread authored yet for project '{project}'.")
 
-	content, created_at = thread
-	return build_envelope(format_block(content, created_at, project, args.staleness_days))
+	# Nothing to emit (global session AND no digest authored yet) -> stay silent rather
+	# than add noise to the many sessions Dustin starts from the workspace root.
+	# Record the load only now, after every fetch succeeded (QA 2026-09-14, CR-6): a
+	# failed load must not mark the session loaded, or the next resume within
+	# STALE_SECONDS would skip into a session that never got its thread.
+	resume_gap.record_load(payload, "continuity-thread", banner=banner)
+	if not blocks:
+		return ""
+	if banner:
+		blocks.insert(0, banner)
+	text = "\n\n".join(blocks)
+	# Combined-budget guard: this hook is a SINGLE invocation (no --chunk machinery),
+	# so the TOTAL additionalContext must fit PAYLOAD_BUDGET. Each block self-truncates,
+	# but two near-max blocks could still sum past the 10K stdout cap — keep the head
+	# (digest is first, so the self-model survives) and flag the cut so it is never silent.
+	if len(text) > PAYLOAD_BUDGET:
+		flag = "\n\n---\n⚠️ CONTINUITY+SELF-MODEL load exceeded the budget and was truncated (tail lost)."
+		text = text[:PAYLOAD_BUDGET - len(flag)] + flag
+	return build_envelope(text)
 
 
 def main():
@@ -414,6 +562,7 @@ def main():
 	"always exit 0" invariant survives every failure mode — a crashing
 	SessionStart hook must never block the session from starting.
 	"""
+	start = time.monotonic()
 	envelope_text = None
 	try:
 		# parse_args() is INSIDE the guard on purpose: argparse calls sys.exit(2)
@@ -447,8 +596,27 @@ def main():
 		if envelope_text:
 			sys.stdout.write(envelope_text + "\n")
 			sys.stdout.flush()
+		warn_if_slow(start, "LoadContinuity")
 	return 0
 
+
+# --- review-seat switch (added 2026-11-30, Dustin: "B sounds better") ---------
+# The FSO review job starts each seat as its own `claude -p` session. Since its
+# v2 design (2026-11-13) a seat is a normal session, so it ran every SessionStart
+# hook and carried memory it never uses. Measured 2026-11-30: a seat-like session
+# starts at about 101k tokens with this switch, against 220-265k without it.
+# The job's seats.py now sets CLAUDE_SKIP_MEMORY_LOAD=1 in each seat's
+# environment, and this loader then prints nothing. CLAUDE.md still loads: a
+# seat needs the rules, not the memory.
+# Why its own variable and not CLAUDE_LIFECYCLE_AGENT (which seats also carry):
+# that one is shared with the session-end and pre-compact save agents, and
+# changing what THEY load was not part of this decision.
+# Alarm budget: a skip is the designed outcome, so it is not logged (a seat
+# fires these hooks about 78 times at start; a log line each would be noise).
+if __name__ == "__main__":
+	import os as _seat_switch_os
+	if _seat_switch_os.environ.get("CLAUDE_SKIP_MEMORY_LOAD"):
+		sys.exit(0)
 
 if __name__ == "__main__":
 	sys.exit(main())

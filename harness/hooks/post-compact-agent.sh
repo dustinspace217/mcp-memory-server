@@ -16,7 +16,9 @@ set -uo pipefail
 LOGFILE="$HOME/.claude/hooks/hook-execution.log"
 
 log() {
-    echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') | PostCompact | $1" >> "$LOGFILE"
+    # session= appended centrally for correlation with SessionEnd/PreCompact
+    # lines (added 2026-06-09; the June failure forensics lacked it).
+    echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') | PostCompact | $1 (session=${SESSION_ID:-unset})" >> "$LOGFILE"
 }
 
 INPUT=$(cat)

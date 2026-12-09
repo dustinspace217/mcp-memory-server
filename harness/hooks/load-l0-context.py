@@ -37,7 +37,10 @@ scoped exception to MCP-is-canonical — every other code path uses MCP normally
 
 When source=="resume", prior session context is preserved by Claude Code itself,
 so re-injecting L0 would just duplicate what's already there. Chunk 0 emits a
-brief skip marker; subsequent chunks stay silent.
+brief skip marker; subsequent chunks stay silent. EXCEPT a STALE resume (this
+hook last loaded this session > 6 h ago, or never -- see resume_gap.py,
+2026-09-14): then every chunk reloads and chunk 0 leads with a "STALE RESUME"
+banner carrying the age.
 
 Always exits 0. Errors degrade to a labeled envelope so the
 "always inject a valid envelope or nothing" invariant is preserved.
@@ -47,12 +50,42 @@ Always exits 0. Errors degrade to a labeled envelope so the
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
+import time
 import traceback
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Sibling module (same directory, first on sys.path for a script): decides whether a
+# resume is stale enough to reload. GUARDED because this import sits outside main()'s
+# always-exit-0 handlers (QA 2026-09-14, CR-2): if the helper is missing or broken,
+# fall back to "every resume reloads" -- the helper's own errors-resolve-toward-RELOAD
+# contract -- never to a crash that leaves the session with no envelope at all.
+try:
+	import resume_gap
+except Exception as _e:  # noqa: BLE001 -- any import failure, by design
+	print(f"load-l0-context: resume_gap unavailable ({_e}); resumes will reload", file=sys.stderr)
+
+	class resume_gap:  # type: ignore[no-redef]
+		"""Stand-in with the same call surface: reload always, record nothing."""
+		@staticmethod
+		def stale_resume(payload, hook, now=None, state_dir=None):
+			return True
+
+		@staticmethod
+		def record_load(payload, hook, now=None, state_dir=None, banner=""):
+			return None
+
+		@staticmethod
+		def stale_banner(payload, hook, now=None, state_dir=None):
+			return "STALE RESUME: resume_gap helper unavailable; reloaded."
+
+		@staticmethod
+		def stale_check(payload, hook, now=None, state_dir=None):
+			return True, "STALE RESUME: resume_gap helper unavailable; reloaded."
 
 
 # ─── configuration ────────────────────────────────────────────────────────────
@@ -80,6 +113,83 @@ PAYLOAD_BUDGET = 9500
 # check-memory-freshness.py for consistency across hooks.
 PROJECT_ROOT_BASE = Path("/home/dustin/Claude")
 
+# The memory DB is shared by several harnesses (Claude Code, Codex, Kimi,
+# Antigravity, OpenCode). Each write carries the writer's REGISTRATION LABEL
+# in observations.source_instance: the MEMORY_INSTANCE_NAME env of that
+# harness's MCP registration (~/.claude.json sets 'fedora' for this instance;
+# the server stores the literal 'unknown' when the env is unset, which then
+# renders as a tag on purpose — a misconfigured writer should be visible).
+# Until 2026-09-09 this loader dropped that column, so a Codex-written L0 row
+# read exactly like a Claude one and the "treat external-model work as
+# claims" rule had nothing to fire on.
+# Rows carrying one of local_sources() stay untagged. The reason is SALIENCE, not
+# cost: an unlabeled row meaning "mine" makes the foreign tags stand out.
+# (Tagging everything would be cheap — only the ~280 rendered L0 + project-L1
+# headers pay, ~2.5K chars, a quarter of one chunk. The 2026-09-09 QA pass
+# corrected an earlier "~7000 rows" figure here that counted the whole DB.)
+# Since 2026-09-10 the label is written at LAUNCH by ~/.local/wrappers/<harness>
+# as "<Harness> <model>" (Codex gpt-6-astra, Claude Code claude-fable-5-1, ...),
+# so a Claude Code session on another model is visible as such. Remaining gaps:
+# a mid-session model change is not reflected (Dustin accepted the rarity),
+# and any launch that bypasses PATH still writes the static 'fedora'.
+# Labels that mean "written by this instance" (see local_sources()):
+#   fedora       — the legacy static label every Claude Code row carried before
+#                  2026-09-10, and STILL what a launch that bypasses the wrapper
+#                  writes (~/.claude.json and consolidation-mcp.json keep it)
+#   Claude Code  — what the wrapper writes when it cannot determine a model
+LOCAL_SOURCES = frozenset({"fedora", "Claude Code"})
+
+# Memo for local_sources(): computed once per hook process (author_tag runs
+# once per rendered row, ~280 times per chunk; the inputs cannot change inside
+# one SessionStart process).
+_LOCAL_SOURCES_MEMO = None
+
+
+def note_session_model(model):
+	"""
+	Records the model Claude Code reported for THIS session (the SessionStart
+	payload's optional `model` field, passed in by main) so that
+	local_sources() can add "Claude Code <model>" without depending on
+	set-memory-instance-label.py having already rewritten the label file —
+	SessionStart hooks run in PARALLEL (docs), so that rewrite races us.
+	Same payload, same field, same string the setter writes: no race.
+	"""
+	global _LOCAL_SOURCES_MEMO
+	model = re.sub(r"\[[^\]]*\]$", "", " ".join(str(model or "").split()))  # canonical: no "[1m]"
+	if model:
+		_LOCAL_SOURCES_MEMO = local_sources() | {f"Claude Code {model}"[:120]}
+
+
+def local_sources():
+	"""
+	Returns the set of labels to treat as our own for THIS session.
+
+	LOCAL_SOURCES plus this session's launch-time label, read from the file
+	named by $MEMORY_INSTANCE_NAME_FILE (written by ~/.local/wrappers/claude,
+	refined by set-memory-instance-label.py, and the same file the memory
+	server stamps into every write of this session). So a row written by a
+	Claude Code session on ANOTHER model — e.g. "Claude Code claude-opus-5"
+	while this session runs Fable — is tagged, which is the point.
+	Memoized after the first call (see _LOCAL_SOURCES_MEMO). Unset env, missing
+	or empty file → just LOCAL_SOURCES, never an error.
+	"""
+	global _LOCAL_SOURCES_MEMO
+	if _LOCAL_SOURCES_MEMO is not None:
+		return _LOCAL_SOURCES_MEMO
+	own = set(LOCAL_SOURCES)
+	label_path = os.environ.get("MEMORY_INSTANCE_NAME_FILE", "").strip()
+	if label_path:
+		try:
+			# Same reduction the server applies on read (one line, one-space, 120
+			# chars): the own-set must equal what the server actually stamped.
+			label = " ".join(Path(label_path).read_text().split())[:120]
+		except OSError:
+			label = ""  # deliberate: an unreadable label file is not a load failure
+		if label:
+			own.add(label)
+	_LOCAL_SOURCES_MEMO = own
+	return own
+
 # Header reminder appended to chunk 0 only. Items that aren't in the DB but
 # Claude should be aware of at session start. Kept short — counts against
 # chunk 0's budget.
@@ -87,7 +197,9 @@ CHUNK0_HEADER_NOTE = (
 	"_Briefly state what's loaded and any warnings before responding. "
 	"Anti-sycophancy file at ~/.claude/projects/-home-dustin-Claude/memory/"
 	"feedback_anti_sycophancy_system.md — re-read if relational or strategic "
-	"work follows. Code changes → run the Post-Coding Process (CLAUDE.md)._"
+	"work follows. Code changes → run the Post-Coding Process (CLAUDE.md). "
+	"A `[L0 · Label]` header = written under another harness's registration "
+	"label, not this instance: treat as a claim to verify._"
 )
 
 
@@ -126,6 +238,11 @@ def parse_args():
 		help="Zero-based chunk index. Multiple hook entries pass 0..N-1.")
 	p.add_argument("--max-entries", type=int, default=999,
 		help="Number of configured SessionStart entries. Triggers overflow warning when total chunks exceed this.")
+	# --connections runs a SEPARATE single-shot mode (no chunking): it emits the
+	# 1-hop relation-neighbors of the L0/L1 anchor entities. Kept fully isolated
+	# from the L0/L1 chunk pipeline so it can never perturb that load-bearing path.
+	p.add_argument("--connections", action="store_true",
+		help="Emit the 1-hop connected-context block (neighbours of the L0/L1 anchor entities) instead of the L0/L1 observation chunks.")
 	return p.parse_args()
 
 
@@ -202,6 +319,7 @@ def verify_schema(conn):
 		"observations": {
 			"entity_id", "content", "context_layer", "importance",
 			"memory_type", "superseded_at", "tombstoned_at", "created_at",
+			"source_instance",
 		},
 	}
 	cur = conn.cursor()
@@ -223,7 +341,9 @@ def fetch_observations(conn, project):
 	"""
 	Returns the ordered list of observations to chunk and emit.
 
-	Each row is (layer_label, entity_name, memory_type, importance, content).
+	Each row is (layer_label, entity_name, memory_type, importance, content,
+	source_instance). source_instance is the writing harness's label (see
+	LOCAL_SOURCES / local_sources()) and feeds the author tag in format_observation.
 	L0 first (always loaded, global scope), then project L1 (if a project is
 	active). Within each layer, importance desc then created_at desc — same
 	ordering get_context_layers uses, so chunks are deterministic.
@@ -236,7 +356,7 @@ def fetch_observations(conn, project):
 	rows = []
 	# L0 — always loaded, no project filter
 	cur.execute("""
-		SELECT 'L0', e.name, o.memory_type, o.importance, o.content
+		SELECT 'L0', e.name, o.memory_type, o.importance, o.content, o.source_instance
 		FROM observations o
 		JOIN entities e ON o.entity_id = e.id
 		WHERE o.context_layer = 'L0'
@@ -249,7 +369,7 @@ def fetch_observations(conn, project):
 	# L1 — project-scoped, only loaded when cwd is inside a project
 	if project:
 		cur.execute("""
-			SELECT 'L1', e.name, o.memory_type, o.importance, o.content
+			SELECT 'L1', e.name, o.memory_type, o.importance, o.content, o.source_instance
 			FROM observations o
 			JOIN entities e ON o.entity_id = e.id
 			WHERE o.context_layer = 'L1'
@@ -263,21 +383,184 @@ def fetch_observations(conn, project):
 	return rows
 
 
+# ─── connected-context (1-hop relation neighbours) ─────────────────────────────
+
+def fetch_connections(conn, project, byte_budget=9000, max_neighbors=20):
+	"""
+	Builds the `--connections` block: the 1-hop relation neighbours of the
+	entities whose observations DID load at session start, so the graph's edges
+	feed auto-recall instead of only being reachable via a deliberate
+	get_connected_context call.
+
+	Anchors = entities with an active L0 observation (global) PLUS, when a project
+	is active, entities with an active L1 observation in that project — i.e. exactly
+	the entities the L0/L1 chunks surface. A neighbour is any entity joined to an
+	anchor by an active relation that is NOT itself an anchor (anchors are already
+	in context). Neighbours are ranked by how many distinct anchors they touch
+	(contextual centrality) then by their top observation's importance.
+
+	Relations store NORMALIZED endpoints (relations.from_entity / to_entity hold
+	entities.normalized_name, not the display name), so the whole traversal runs in
+	normalized-name space and only maps back to display name + headline at the end.
+
+	Returns the markdown block, or "" when there are no anchors / no neighbours /
+	nothing that fits — in which case the caller emits an empty (no-op) envelope.
+
+	BOUNDING (hardened 2026-06-04 after a code-review + adversarial pass):
+	- byte_budget is checked against the SERIALIZED envelope's UTF-8 byte length,
+	  not the inner code-point count: the Claude Code stdout cap (~10K) is on the
+	  wrapped JSON, and build_envelope's json.dumps escapes non-ASCII to \\uXXXX
+	  (≈6 bytes/char), so a code-point budget can silently blow the real cap on
+	  unicode-heavy content. 9000 leaves margin under 10K.
+	- relations are read with a FULL scan and filtered in Python rather than via an
+	  `IN (?, ?, …)` clause, so the anchor count can grow without ever hitting
+	  SQLite's SQLITE_MAX_VARIABLE_NUMBER limit (the table is small — a scan is
+	  trivial). Anchor display names are captured up front for the same reason.
+	- neighbours are shortlisted by anchor-link count BEFORE the per-neighbour
+	  hydrate query, so a single high-degree anchor can't trigger a query storm.
+	"""
+	cur = conn.cursor()
+	active_obs = "(o.superseded_at IS NULL OR o.superseded_at='') AND (o.tombstoned_at IS NULL OR o.tombstoned_at='')"
+	active_ent = "(e.superseded_at IS NULL OR e.superseded_at='') AND (e.tombstoned_at IS NULL OR e.tombstoned_at='')"
+
+	# 1. Anchors as normalized_name -> display name (capturing the display name here
+	#    avoids a second IN-clause later). Same entities the L0/L1 chunks surface.
+	anchors = {}
+	cur.execute(f"""
+		SELECT DISTINCT e.normalized_name, e.name FROM observations o JOIN entities e ON o.entity_id=e.id
+		WHERE o.context_layer='L0' AND {active_obs} AND {active_ent}
+	""")
+	for nn, nm in cur.fetchall():
+		anchors[nn] = nm
+	if project:
+		cur.execute(f"""
+			SELECT DISTINCT e.normalized_name, e.name FROM observations o JOIN entities e ON o.entity_id=e.id
+			WHERE o.context_layer='L1' AND e.project=? AND {active_obs} AND {active_ent}
+		""", (project,))
+		for nn, nm in cur.fetchall():
+			anchors[nn] = nm
+	if not anchors:
+		return ""
+
+	# 2. Full scan of active relations, filtered in Python (no IN-clause → no
+	#    variable-limit ceiling). Empty/NULL endpoints are skipped.
+	cur.execute("""
+		SELECT from_entity, to_entity FROM relations
+		WHERE (superseded_at IS NULL OR superseded_at='') AND (tombstoned_at IS NULL OR tombstoned_at='')
+	""")
+	neigh = {}  # neighbour normalized_name -> set of anchor normalized_names it touches
+	for frm, to in cur.fetchall():
+		if not frm or not to:
+			continue
+		if frm in anchors and to not in anchors:
+			neigh.setdefault(to, set()).add(frm)
+		if to in anchors and frm not in anchors:
+			neigh.setdefault(frm, set()).add(to)
+	if not neigh:
+		return ""
+
+	# 3. Shortlist by anchor-link count BEFORE hydrating (caps the per-neighbour
+	#    query count), then hydrate each: display name, type, top active headline.
+	candidates = sorted(neigh.items(), key=lambda kv: len(kv[1]), reverse=True)[: max_neighbors * 3]
+	scored = []  # (anchor_count, top_importance, display_name, type, headline, anchor_set)
+	for nname, anchset in candidates:
+		cur.execute(f"""
+			SELECT e.name, e.entity_type,
+			       (SELECT o.content FROM observations o WHERE o.entity_id=e.id AND {active_obs}
+			        ORDER BY o.importance DESC, o.created_at DESC, o.id DESC LIMIT 1),
+			       (SELECT MAX(o.importance) FROM observations o WHERE o.entity_id=e.id AND {active_obs}),
+			       (SELECT o.source_instance FROM observations o WHERE o.entity_id=e.id AND {active_obs}
+			        ORDER BY o.importance DESC, o.created_at DESC, o.id DESC LIMIT 1)
+			FROM entities e WHERE e.normalized_name=? AND {active_ent} LIMIT 1
+		""", (nname,))
+		row = cur.fetchone()
+		if not row or not row[0]:
+			continue  # neighbour entity superseded/tombstoned or empty display name — skip
+		# The headline and its source come from the SAME top observation: identical
+		# ORDER BY + LIMIT 1, with o.id (autoincrement primary key) as the final
+		# tiebreak so the order is TOTAL — one add_observations batch stamps every
+		# row with the same created_at (sqlite-store.ts), and without the id term
+		# two scalar subqueries have no cross-query ordering guarantee on a full tie.
+		# So the author tag describes the text shown, not the entity as a whole.
+		name, etype, headline, top_imp, hl_source = row
+		scored.append((len(anchset), top_imp or 0.0, name, etype or "?", headline or "", anchset, hl_source))
+	if not scored:
+		return ""
+
+	# 4. Rank (most anchor-links first, then importance); emit within max_neighbors
+	#    AND the serialized-envelope byte budget (see BOUNDING note above).
+	scored.sort(key=lambda r: (r[0], r[1]), reverse=True)
+	lines = [
+		"# MEMORY — connected context (1 hop from the loaded L0/L1 entities)",
+		"_Entities linked to what loaded above; headline only. Use get_connected_context / open_nodes for depth. "
+		"A `[Label]` prefix on a headline = written under another harness's registration label._",
+		"",
+	]
+	shown = 0
+	for acount, imp, name, etype, headline, anchset, hl_source in scored:
+		if shown >= max_neighbors:
+			break
+		via = ", ".join(sorted(anchors.get(a, a) for a in anchset)[:3])
+		hl = " ".join(headline.split())  # collapse whitespace/newlines
+		if len(hl) > 200:
+			hl = hl[:199] + "…"
+		tag = author_tag(hl_source)
+		if tag:
+			# Prepended AFTER the 200-char cap, so a tagged headline runs up to
+			# len(tag)+3 over it. Deliberate: the cap is a readability guard on the
+			# text; the byte check below is the real bound on the envelope.
+			hl = f"[{tag}] {hl}"  # headline written under another registration label
+		candidate = lines + [f"### ↗ {name} ({etype}) — linked to: {via}\n{hl}\n"]
+		# Measure the REAL serialized envelope (JSON-escaped) against the byte cap.
+		if shown > 0 and len(build_envelope("\n".join(candidate)).encode("utf-8")) > byte_budget:
+			break
+		lines = candidate
+		shown += 1
+	return "\n".join(lines) if shown else ""
+
+
 # ─── output formatting ───────────────────────────────────────────────────────
 
-def format_observation(layer, entity_name, mtype, importance, content):
+def author_tag(source):
+	"""
+	Returns the author label to show for an observation, or "" for our own.
+
+	`source` is observations.source_instance, a launch-time label such as
+	"Codex gpt-6-astra" (see the LOCAL_SOURCES comment). Anything in
+	local_sources() renders nothing; anything else
+	('ChatGPT 5.5', 'Kimi K3', 'windows-mele', the server's 'unknown'
+	fallback, ...) is returned verbatim so the reader can tell a note written
+	under another label from one written under its own. The column is NOT NULL
+	(v10 migration backfilled old rows to 'fedora'), so the `not source` guard
+	is defence for a caller passing None, not a real DB state.
+	Twin of the same helper in load-inflight-roster.py (hooks are standalone
+	files by design, no shared module).
+	"""
+	if not source or source in local_sources():
+		return ""
+	return str(source)
+
+
+def format_observation(layer, entity_name, mtype, importance, content, source=""):
 	"""
 	Formats one observation as a markdown block with a layer-tagged header.
 
 	Importance: whole numbers render without ".0" (5.0 → 5), fractional values
 	keep one decimal (4.5 stays 4.5).
+
+	Author: a foreign source_instance renders INSIDE the layer bracket —
+	`[L0 · ChatGPT 5.5]` — so it sits where the eye already lands on every row
+	and cannot be mistaken for part of the entity name. Own rows stay `[L0]`.
+	`source` defaults to "" so older 5-tuple callers keep working.
 	"""
 	mtype_str = mtype or "?"
 	if importance == int(importance):
 		imp_str = str(int(importance))
 	else:
 		imp_str = f"{importance:g}"
-	return f"### [{layer}] {entity_name} ({mtype_str}, imp={imp_str})\n{content}\n"
+	tag = author_tag(source)
+	layer_str = f"{layer} · {tag}" if tag else layer
+	return f"### [{layer_str}] {entity_name} ({mtype_str}, imp={imp_str})\n{content}\n"
 
 
 def plan_chunks(rows, project):
@@ -400,29 +683,128 @@ def log_error():
 		pass
 
 
+# ─── slow-hook self-timing (early warning before the silent timeout) ───────────
+
+# SessionStart hooks are killed at their per-hook timeout (10s) and the kill is SILENT —
+# the dropped context isn't reported anywhere a human or the next session sees. A hook
+# can't detect its OWN hard hang (dead before it could log), but it CAN flag itself
+# creeping toward the cliff: if it ran slow but completed, append a WARN to the log
+# session-health-check.py already scans, turning gradual slowness (DB lock, heavy load,
+# the weak N100) into a visible early signal instead of an eventual silent drop. Each of
+# the ~20 chunk invocations self-times independently — under real contention several may
+# warn at once, which is loud-but-accurate (the count is the signal).
+SLOW_HOOK_SECONDS = 4.0
+HOOK_EXEC_LOG = Path.home() / ".claude" / "hooks" / "hook-execution.log"
+
+
+def warn_if_slow(start, hook_name):
+	"""Append a WARN to hook-execution.log iff this hook took longer than the 4s soft
+	threshold (≈130× its steady-state, so silent in the normal case). Best-effort — a
+	logging failure must never affect the hook. LIMIT: only catches slow-but-completing,
+	not a hard hang past the 10s kill (that needs external accounting — deferred)."""
+	try:
+		elapsed = time.monotonic() - start
+		if elapsed > SLOW_HOOK_SECONDS:
+			ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+			with HOOK_EXEC_LOG.open("a") as fh:
+				fh.write(f"{ts} | {hook_name} | WARN: slow SessionStart hook "
+					f"({elapsed:.1f}s > {SLOW_HOOK_SECONDS:.0f}s soft threshold; 10s timeout)\n")
+	except Exception:
+		pass                                       # surfacing is best-effort, never load-bearing
+
+
 # ─── entry point ─────────────────────────────────────────────────────────────
 
-def update_overflow_flag(total_chunks, max_entries):
+def describe_overflow(rows, chunks, project, max_entries):
+	"""
+	Builds the two overflow messages (statusline flag + in-context warning) from
+	one shared analysis, so the two routes can never disagree.
+
+	Receives: `rows` (from fetch_observations — column 0 is the layer label 'L0'
+	or 'L1'), `chunks` (from plan_chunks over ALL rows), the active project name
+	(None for global), and the configured entry count.
+	Returns: (flag_text, context_text) — flag_text is the one-liner statusline.sh
+	renders; context_text is the fuller paragraph appended to the last chunk.
+
+	Why split L0 from L1: a bare "needs 34 chunks" cannot tell the reader whether
+	the GLOBAL L0 layer outgrew the config (fix: add entries or trim L0) or a
+	single project's L1 pushed an otherwise-fitting L0 over the line (fix: trim
+	THAT project's L1). Dustin asked for exactly this distinction 2026-08-30.
+	Method: re-plan the L0 rows alone. plan_chunks is deterministic, its budget
+	depends only on chunk index, and L0 rows are always emitted first — so the
+	L0-only plan reproduces the full plan's chunk boundaries up to the last L0
+	row. The boundary chunk may ALSO hold the first L1 rows; it is credited to
+	L0 here, so `l0_chunks` = chunks containing >=1 L0 row and `l1_chunks` =
+	chunks that are purely L1 (can be 0 while L1 rows still exist — see below).
+	Second plan_chunks call is cheap (string-length arithmetic over ~200 rows).
+	"""
+	total = len(chunks)
+	l0_rows = [r for r in rows if r[0] == "L0"]
+	has_l1 = len(l0_rows) < len(rows)
+	l0_chunks = len(plan_chunks(l0_rows, project))
+	l1_chunks = total - l0_chunks
+	# Observations in the chunks that will never run, split by layer so the
+	# reader knows which layer's data is actually missing from context.
+	missing_idx = [i for c in chunks[max_entries:] for i in c]
+	missing_l0 = sum(1 for i in missing_idx if rows[i][0] == "L0")
+	missing_l1 = len(missing_idx) - missing_l0
+	extra = total - max_entries
+
+	# Gate on L1 ROWS existing, not on l1_chunks: a small L1 that fits inside
+	# L0's boundary chunk contributes 0 extra chunks yet its rows can still be
+	# among the dropped ones (QA CR-1, 2026-08-30).
+	if has_l1:
+		# Say whether L0 alone already overflows so the reader knows which layer
+		# to trim first.
+		l0_note = (f"L0 alone overflows by {l0_chunks - max_entries}"
+			if l0_chunks > max_entries else "L0 alone fits")
+		flag = (f"L0+L1[{project}] overflow: L0 {l0_chunks} + L1 {l1_chunks} = {total} chunks, "
+			f"{max_entries} configured (+{extra}; {l0_note})")
+		layer_blame = (f"L0 needs {l0_chunks} chunks on its own ({l0_note}); the L1 layer for "
+			f"project '{project}' adds {l1_chunks} more"
+			+ ("." if l1_chunks else " (it fits inside L0's last chunk)."))
+		missing_desc = f"{missing_l0} L0 + {missing_l1} L1[{project}] observations"
+	else:
+		flag = f"L0 overflow: needs {total} chunks, {max_entries} configured (+{extra} more entries)"
+		layer_blame = ("This is L0 alone — no project L1 is loaded "
+			+ ("from the workspace root." if not project
+				else f"(project '{project}' has no active L1 observations)."))
+		missing_desc = f"{missing_l0} L0 observations"
+
+	context = (
+		f"\n\n---\n"
+		f"⚠️ MEMORY CONFIG WARNING: {'L0+L1' if has_l1 else 'L0'} needs {total} chunks but only "
+		f"{max_entries} SessionStart entries are configured. {layer_blame} "
+		f"{missing_desc} across {extra} chunk(s) are NOT loaded. "
+		f"Add {extra} more `load-l0-context.py --chunk=N --max-entries=M` entries to "
+		f"settings.json (or call mcp__memory__get_context_layers for the missing content)."
+	)
+	return flag, context
+
+
+def update_overflow_flag(flag_text, overflowed):
 	"""
 	Write or clear the statusline overflow flag.
 
-	The existing in-context warning (appended to the last chunk) reaches only
-	Claude — Dustin never sees it unless Claude relays it, which is unreliable.
-	This flag file is the user-facing route: statusline.sh renders it when present.
-	Called once, on chunk 0 (which always runs and has the full chunk plan), and
-	clears the flag when there's no overflow so a fixed config self-heals on the
-	next session start.
+	The existing in-context warning (appended to the last CONFIGURED chunk,
+	index max_entries-1) reaches only Claude — Dustin never sees it unless Claude
+	relays it, which is unreliable. This flag file is the user-facing route:
+	statusline.sh renders it when present. Called once, on chunk 0 (which always
+	runs and has the full chunk plan), and clears the flag when there's no
+	overflow so a fixed config self-heals on the next session start.
+
+	Receives: `flag_text` (the one-liner from describe_overflow) and `overflowed`
+	(bool — total chunks > configured entries). Passing the text in, rather than
+	rebuilding it here, keeps the flag identical to the in-context warning's
+	numbers by construction.
 
 	Best-effort: a flag-file failure must never break context loading, so all
 	filesystem errors are swallowed.
 	"""
 	try:
-		if total_chunks > max_entries:
-			missing = total_chunks - max_entries
+		if overflowed:
 			OVERFLOW_FLAG_PATH.parent.mkdir(parents=True, exist_ok=True)
-			OVERFLOW_FLAG_PATH.write_text(
-				f"L0 overflow: needs {total_chunks} chunks, {max_entries} configured (+{missing} more entries)"
-			)
+			OVERFLOW_FLAG_PATH.write_text(flag_text)
 		elif OVERFLOW_FLAG_PATH.exists():
 			OVERFLOW_FLAG_PATH.unlink()
 	except OSError:
@@ -435,16 +817,48 @@ def _main_inner(args):
 	"""
 	payload = read_payload()
 	source = payload.get("source", "unknown")
+	# Own-label from THIS payload (CR-2/AS-3): SessionStart hooks run in parallel,
+	# so the label-file rewrite by set-memory-instance-label.py may not have
+	# landed yet; the payload's optional `model` is the same string it writes.
+	note_session_model(payload.get("model"))
 
 	# Skip reload on resume — prior session context is preserved by Claude
 	# Code itself, so re-injecting would just duplicate. Chunk 0 emits a
 	# brief marker; chunks 1+ stay silent (empty envelope, no injection).
+	# UNLESS the resume is stale (this hook last loaded this session >
+	# resume_gap.STALE_SECONDS ago, or never): then a duplicate beats a
+	# days-old memory load (2026-09-14, Dustin). Chunks and the --connections
+	# pass each run as their OWN PROCESS in parallel and ask independently;
+	# they agree only because resume_gap treats a marker younger than its
+	# SIBLING_WINDOW as "a sibling of this start already reloads" (QA
+	# 2026-09-14, CR-1/TA-1/SLA-1 -- without that window the first chunk to
+	# record made the rest skip). The `source == "resume"` test comes FIRST
+	# on purpose: compact/clear/startup must always load, whatever the
+	# marker says (TA-2).
+	# The --connections pass is a separate, supplementary load with its own
+	# marker label: sharing the chunks' label let a successful connections pass
+	# mark the session loaded while the chunk fetches had failed (cross-family
+	# review 2026-09-14, XFK-3).
+	marker = "l0-context-connections" if args.connections else "l0-context"
+	banner = ""
 	if source == "resume":
-		if args.chunk == 0:
-			return build_envelope(
-				"MEMORY: resume detected, prior context preserved (no reload)."
-			)
-		return ""  # silent — no additionalContext injection
+		# One marker read both decides and describes (a second read could see a
+		# sibling's record in between and mislabel the reason).
+		stale, banner = resume_gap.stale_check(payload, marker)
+		if not stale:
+			# The connected-context block is supplementary; on resume the prior
+			# context (incl. whatever it surfaced) is preserved, so stay silent.
+			if args.connections:
+				return ""
+			if args.chunk == 0:
+				return build_envelope(
+					"MEMORY: resume detected, prior context preserved (no reload)."
+				)
+			return ""  # silent — no additionalContext injection
+		if args.chunk != 0 or args.connections:
+			banner = ""                            # only chunk 0 carries the header
+	# `banner` is the corrective-reload header chunk 0 prefixes to its block
+	# (directive 6 -- act loudly); "" for every non-resume source.
 
 	if not DB_PATH.exists():
 		# Fresh install or DB moved. Chunk 0 reports; others silent.
@@ -456,6 +870,19 @@ def _main_inner(args):
 
 	project = derive_project(payload["cwd"])
 
+	# --connections mode: a separate single-shot path that emits the 1-hop
+	# relation neighbours of the L0/L1 anchors. Fully isolated from the chunk
+	# pipeline below so it cannot affect the load-bearing L0/L1 load.
+	if args.connections:
+		conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+		try:
+			verify_schema(conn)
+			text = fetch_connections(conn, project)
+		finally:
+			conn.close()
+		resume_gap.record_load(payload, marker)          # after success only (CR-6)
+		return build_envelope(text) if text else ""
+
 	# Read-only connection — this hook should never modify the DB.
 	conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
 	try:
@@ -463,6 +890,11 @@ def _main_inner(args):
 		rows = fetch_observations(conn, project)
 	finally:
 		conn.close()
+	# Record the load now, after the fetch succeeded (QA 2026-09-14, CR-6) and BEFORE
+	# the empty-result return below: an empty L0 is a successful load, and skipping
+	# the record there made every later resume reload and log "no record of a prior
+	# load" (cross-family review, XFK-3).
+	resume_gap.record_load(payload, marker, banner=banner)
 
 	if not rows:
 		if args.chunk == 0:
@@ -473,10 +905,19 @@ def _main_inner(args):
 
 	chunks = plan_chunks(rows, project)
 
+	# One shared L0-vs-L1 breakdown feeds both overflow routes below (statusline
+	# flag on chunk 0, in-context warning on the last configured chunk).
+	overflowed = len(chunks) > args.max_entries
+	# Only analyse when it matters — ~20 hook processes run per session start
+	# and the second plan_chunks pass is wasted when nothing overflows (CR-3).
+	flag_text, overflow_context = ("", "")
+	if overflowed:
+		flag_text, overflow_context = describe_overflow(rows, chunks, project, args.max_entries)
+
 	# Surface overflow to the user (not just Claude) via the statusline flag.
 	# Done on chunk 0 because it always runs and sees the full chunk plan.
 	if args.chunk == 0:
-		update_overflow_flag(len(chunks), args.max_entries)
+		update_overflow_flag(flag_text, overflowed)
 
 	text = build_chunk_text(rows, chunks, args.chunk, project)
 	if not text:
@@ -493,22 +934,11 @@ def _main_inner(args):
 	# This guard is the systemic protection that lets us configure exactly the
 	# number of entries we need today (3) without risking data loss when L0
 	# grows past that threshold.
-	if len(chunks) > args.max_entries and args.chunk == args.max_entries - 1:
-		missing_chunks = len(chunks) - args.max_entries
-		# Sum observation count across the chunks that won't run.
-		missing_obs = sum(
-			len(chunks[i]) for i in range(args.max_entries, len(chunks))
-		)
-		text += (
-			f"\n\n---\n"
-			f"⚠️ MEMORY CONFIG WARNING: L0+L1 needs {len(chunks)} chunks but only "
-			f"{args.max_entries} SessionStart entries are configured. "
-			f"{missing_obs} observations across {missing_chunks} chunk(s) are NOT "
-			f"loaded. Add {missing_chunks} more `load-l0-context.py --chunk=N "
-			f"--max-entries=M` entries to settings.json (or call "
-			f"mcp__memory__get_context_layers for the missing content)."
-		)
+	if overflowed and args.chunk == args.max_entries - 1:
+		text += overflow_context
 
+	if banner:
+		text = banner + "\n\n" + text
 	return build_envelope(text)
 
 
@@ -517,6 +947,7 @@ def main():
 	Hook entry point. Wraps _main_inner in typed exception handlers so the
 	"always exit 0" invariant survives any failure mode.
 	"""
+	start = time.monotonic()
 	envelope_text = None
 	try:
 		# parse_args() is INSIDE the guard on purpose: argparse calls sys.exit(2)
@@ -559,8 +990,27 @@ def main():
 		if envelope_text:
 			sys.stdout.write(envelope_text + "\n")
 			sys.stdout.flush()
+		warn_if_slow(start, "LoadL0")
 	return 0
 
+
+# --- review-seat switch (added 2026-11-30, Dustin: "B sounds better") ---------
+# The FSO review job starts each seat as its own `claude -p` session. Since its
+# v2 design (2026-11-13) a seat is a normal session, so it ran every SessionStart
+# hook and carried memory it never uses. Measured 2026-11-30: a seat-like session
+# starts at about 101k tokens with this switch, against 220-265k without it.
+# The job's seats.py now sets CLAUDE_SKIP_MEMORY_LOAD=1 in each seat's
+# environment, and this loader then prints nothing. CLAUDE.md still loads: a
+# seat needs the rules, not the memory.
+# Why its own variable and not CLAUDE_LIFECYCLE_AGENT (which seats also carry):
+# that one is shared with the session-end and pre-compact save agents, and
+# changing what THEY load was not part of this decision.
+# Alarm budget: a skip is the designed outcome, so it is not logged (a seat
+# fires these hooks about 78 times at start; a log line each would be noise).
+if __name__ == "__main__":
+	import os as _seat_switch_os
+	if _seat_switch_os.environ.get("CLAUDE_SKIP_MEMORY_LOAD"):
+		sys.exit(0)
 
 if __name__ == "__main__":
 	sys.exit(main())

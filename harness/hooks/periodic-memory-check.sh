@@ -40,7 +40,7 @@ if [ $((COUNT % 10)) -eq 0 ]; then
 {
   "hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",
-    "additionalContext": "PERIODIC MEMORY CHECK (turn $COUNT): Scan the conversation since your last memory save for: (1) decisions made and their reasoning, (2) user preferences or corrections expressed, (3) experiential/emotional moments worth preserving (personal disclosure, trust shifts, tension, breakthroughs), (4) project status changes, (5) procedures learned. Save anything valuable to MCP now while you have full context — these degrade when saved from a transcript later. If nothing is worth saving, proceed normally."
+    "additionalContext": "PERIODIC MEMORY CHECK (turn $COUNT): Scan the conversation since your last memory save for: (1) decisions made and their reasoning, (2) user preferences or corrections expressed, (3) experiential/emotional moments worth preserving (personal disclosure, trust shifts, tension, breakthroughs), (4) project status changes, (5) procedures learned, (6) wins worth preserving — a success, an approved or shipped artifact, or the user expressing approval/excitement (gate on a real signal; don't manufacture one). Save anything valuable to MCP now while you have full context — these degrade when saved from a transcript later. If nothing is worth saving, proceed normally."
   }
 }
 EOF
