@@ -55,7 +55,7 @@ expect() {
 # Each function sets the three paths as locals, so sourcing paths.sh inside it
 # leaves the script-level values untouched.
 golden_rewrite() {
-	local CLAUDE_HOME="/opt/a&b/.claude" WORKSPACE_BASE="/opt/my ws" AUDIT_STATE_DIR="/opt/st|ate"
+	local CLAUDE_HOME="/opt/a&b/.claude" WORKSPACE_BASE='/opt/my ws\x' AUDIT_STATE_DIR="/opt/st|ate"
 	local got want
 	# shellcheck source=SCRIPTDIR/../paths.sh
 	source "$HARNESS_DIR/paths.sh"
@@ -63,24 +63,29 @@ golden_rewrite() {
 		"x /home/dustin/.local/state/claude-memory-audit/ts" \
 		"y /home/dustin/Claude/proj" \
 		"z /home/dustin/.claude/hooks/a.py" | substitute_paths -)"
-	want="$(printf '%s\n' "x /opt/st|ate/ts" "y /opt/my ws/proj" "z /opt/a&b/.claude/hooks/a.py")"
+	want="$(printf '%s\n' "x /opt/st|ate/ts" 'y /opt/my ws\x/proj' "z /opt/a&b/.claude/hooks/a.py")"
 	[[ "$got" == "$want" ]]
 }
+# The guard's own message must appear: GNU sed would also reject a raw newline
+# (an unterminated s command), so a bare non-zero exit would not prove the
+# guard ran (QA 2026-12-09 FX-4).
 golden_newline_refused() {
 	local CLAUDE_HOME=$'/opt/bad\nname' WORKSPACE_BASE="/opt/ws" AUDIT_STATE_DIR="/opt/state"
+	local err
 	# shellcheck source=SCRIPTDIR/../paths.sh
 	source "$HARNESS_DIR/paths.sh"
-	! echo x | substitute_paths - >/dev/null 2>&1
+	err="$(echo x | substitute_paths - 2>&1 >/dev/null)" && return 1
+	grep -q "refusing a path that contains a newline" <<<"$err"
 }
 if golden_rewrite; then
-	ok "golden: each rule rewrites once, and '&', '|' and spaces survive literally"
+	ok "golden: each rule rewrites once, and '&', '|', '\\' and spaces survive literally"
 else
 	bad "golden: substitute_paths output differs from the fixed answer"
 fi
 if golden_newline_refused; then
-	ok "golden: a path containing a newline is refused"
+	ok "golden: a path containing a newline is refused by the guard"
 else
-	bad "golden: a path containing a newline was accepted"
+	bad "golden: a path containing a newline was not refused by the guard"
 fi
 
 # --- check: working-tree mode against a fake deployment ----------------------
@@ -154,14 +159,44 @@ expect "--ref bfe492f (before the #107 sync) -> DIFFERS" 1 "^DIFFERS  load-l0-co
 expect "--ref with an unknown commit -> exit 2" 2 "^ERROR: cannot read commit" -- "$CHECK" --ref no-such-ref
 expect "an unknown argument -> exit 2" 2 "^ERROR: usage" -- "$CHECK" --bogus
 
+expect "a path paths.sh refuses -> exit 2" 2 "refusing a path" -- env AUDIT_STATE_DIR=$'/opt/bad\nname' "$CHECK"
+
 # --- pre-push: the hook fed the stdin git sends --------------------------------
+# A stub gitleaks on PATH records its arguments and exits with $STUB_EXIT, so
+# these cases do not depend on the real scanner or on what it would find.
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/gitleaks" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+exit "${STUB_EXIT:-0}"
+STUB
+chmod +x "$TMP/bin/gitleaks"
+export STUB_LOG="$TMP/gitleaks-args.log"
 zero="0000000000000000000000000000000000000000"
 head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 old_sha="$(git -C "$REPO_ROOT" rev-parse bfe492f)"
-prepush() { (cd "$REPO_ROOT" && "$PREPUSH" origin url <<<"$1"); }
-expect "pre-push: a synced commit is allowed" 0 "" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha"
-expect "pre-push: a drifted commit is blocked" 1 "^pre-push: blocked. refs/heads/old" -- prepush "refs/heads/old $old_sha refs/heads/old $zero"
+# prepush <stdin line> [stub exit] — run the hook from the repo root as git would.
+prepush() { (cd "$REPO_ROOT" && PATH="$TMP/bin:$PATH" STUB_EXIT="${2:-0}" "$PREPUSH" origin url <<<"$1"); }
+expect "pre-push: a synced branch tip is allowed" 0 "^SYNC: .*at $head_sha" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha"
+expect "pre-push: a drifted branch tip is blocked" 1 "^pre-push: blocked. The tip of refs/heads/old" -- prepush "refs/heads/old $old_sha refs/heads/old $zero"
 expect "pre-push: a branch deletion is skipped" 0 "" -- prepush "(delete) $zero refs/heads/gone $old_sha"
+expect "pre-push: a tag on an old commit is not drift-checked" 0 "" -- prepush "refs/tags/v0 $old_sha refs/tags/v0 $zero"
+expect "pre-push: a gitleaks finding blocks" 1 "possible secret" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha" 42
+expect "pre-push: a failed scan blocks as could-not-run" 1 "secret scan could not run" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha" 3
+: > "$STUB_LOG"
+prepush "refs/heads/main $head_sha refs/heads/main $old_sha" >/dev/null 2>&1
+if grep -q -- "--log-opts=$old_sha..$head_sha" "$STUB_LOG"; then
+	ok "pre-push: a normal update scans remote..local"
+else
+	bad "pre-push: normal update range wrong: $(cat "$STUB_LOG")"
+fi
+: > "$STUB_LOG"
+prepush "refs/heads/main $head_sha refs/heads/main 1111111111111111111111111111111111111111" >/dev/null 2>&1
+if grep -q -- "--log-opts=$head_sha --not --remotes" "$STUB_LOG"; then
+	ok "pre-push: an unfetched remote tip falls back to --not --remotes"
+else
+	bad "pre-push: unfetched remote tip range wrong: $(cat "$STUB_LOG")"
+fi
 
 echo
 echo "RESULT: $pass passed, $fail failed"

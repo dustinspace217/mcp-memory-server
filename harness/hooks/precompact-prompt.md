@@ -68,7 +68,9 @@ Steps:
    entity object, one entry per content: {entityName, contents: [..], memoryTypes: ['fact'],
    importances: [3], contextLayers: [null]}. There is no singular memoryType / importance /
    contextLayer field on add_observations; a wrongly-named field is dropped and the
-   observation is stored untyped.
+   observation is stored untyped. create_entities takes no type fields at all, so create a
+   new entity with an empty observations list, then add its observations with
+   add_observations.
 6. Before adding, check if an existing observation covers the same topic — supersede stale observations, but respect the IN-SESSION MEMORY PROTECTION rule above.
 
 === TASK 3: EXPERIENTIAL + INTROSPECTIVE OBSERVATIONS ===

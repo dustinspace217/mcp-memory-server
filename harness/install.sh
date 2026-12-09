@@ -320,6 +320,10 @@ print_integration_steps() {
 
 main() {
 	check_deps
+	# Refuse an unusable configured path (paths.sh rejects a newline) before
+	# anything is backed up or written, so a refusal leaves no half-installed
+	# hooks behind; this also runs for --dry-run (QA 2026-12-09 FX-6).
+	substitute_paths - </dev/null >/dev/null || { echo "install.sh: unusable path configuration; nothing was changed." >&2; exit 1; }
 	show_plan
 	confirm
 

@@ -44,12 +44,14 @@ milestone, win, introspective, emotional, narrative, relational, feedback. If ge
 none fits, use 'fact'. Untyped observations are invisible to every memoryType-filtered
 query — an untyped memory is a half-lost memory. (Added 2026-07-02: the audit found 798
 null-typed observations, growing faster than consolidation classifies them.)
-CALL SHAPE: "memoryType", "importance" and "contextLayer" below name VALUES. On the
+CALL SHAPE: "memoryType", "importance" and "contextLayer" in this prompt name VALUES. On the
 add_observations tool they go in PARALLEL ARRAYS inside each entity object, one entry per
 content: {entityName, contents: [..], memoryTypes: ['narrative'], importances: [3],
 contextLayers: [null]}. There is no singular memoryType / importance / contextLayer field
 on add_observations; a wrongly-named field is dropped and the observation is stored untyped
-(this produced untyped session narratives as recently as 2026-12-08).
+(this produced untyped session narratives as recently as 2026-12-08). create_entities takes
+no type fields at all, so create a new entity with an empty observations list, then add its
+observations with add_observations.
 
 DO NOT STORE:
 - Function signatures, parameter lists, return types, line numbers

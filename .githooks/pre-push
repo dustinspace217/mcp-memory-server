@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# .githooks/pre-push — before a push, for every commit being pushed: (1) block
-# if its harness hooks differ from the copies deployed on this machine
-# (issue #108), and (2) scan the commits being published for secrets.
+# .githooks/pre-push — before a push: (1) for each branch being pushed, block if
+# the harness hooks in its tip commit differ from the copies deployed on this
+# machine (issue #108), and (2) scan the commits being published for secrets.
 #
 # Install on the origin clone by COPYING this file into the clone's local
 # hooks folder (from the repo root: cp .githooks/pre-push .git/hooks/pre-push).
@@ -38,31 +38,45 @@ if [[ ! -x "$check" ]]; then
 fi
 
 status=0
+leak_code=42   # gitleaks exits with this on a finding; any other non-zero is a failed scan
 # Bounded by the refs in this push (git sends one line per ref).
-while read -r local_ref local_sha _ remote_sha; do
+while read -r local_ref local_sha remote_ref remote_sha; do
 	[[ -n "${local_sha:-}" ]] || continue
 	[[ "$local_sha" == "$zero" ]] && continue   # deleting a remote branch: nothing to check
 
-	"$check" --ref "$local_sha"
-	code=$?
-	if [[ $code -eq 1 ]]; then
-		echo "pre-push: blocked. $local_ref ($local_sha) has harness hooks that differ from the deployed copies above."
-		echo "Compare each pair, copy the newer over the older, commit, then push again."
-		status=1
-	elif [[ $code -ne 0 ]]; then
-		echo "pre-push: blocked. The drift check could not run for $local_ref (exit $code)."
-		status=1
+	# The drift check covers branches only: the goal is that the published hooks
+	# match, and a tag on an older release or an orphan ref would be blocked for
+	# no reason (QA 2026-12-09 FX-3). It checks the branch's tip commit.
+	if [[ "$remote_ref" == refs/heads/* ]]; then
+		"$check" --ref "$local_sha" </dev/null
+		code=$?
+		if [[ $code -eq 1 ]]; then
+			echo "pre-push: blocked. The tip of $local_ref ($local_sha) has harness hooks that differ from the deployed copies above."
+			echo "Compare each pair, copy the newer over the older, commit, then push again."
+			status=1
+		elif [[ $code -ne 0 ]]; then
+			echo "pre-push: blocked. The drift check could not run for $local_ref (exit $code)."
+			status=1
+		fi
 	fi
 
 	if command -v gitleaks >/dev/null 2>&1; then
-		if [[ "$remote_sha" == "$zero" ]]; then
-			range="$local_sha --not --remotes"   # new branch: only commits not on any remote
+		# New branch, or a remote tip this clone never fetched (a force-push over
+		# someone else's work): scan only what no remote has yet (FX-2).
+		if [[ "$remote_sha" == "$zero" ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+			range="$local_sha --not --remotes"
 		else
 			range="$remote_sha..$local_sha"
 		fi
-		if ! gitleaks git "$repo_root" --log-opts="$range" --no-banner --redact >/dev/null 2>&1; then
-			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($range)."
-			echo "Run: gitleaks git . --log-opts=\"$range\" --redact"
+		scan_out="$(gitleaks git "$repo_root" --log-opts="$range" --no-banner --redact --exit-code "$leak_code" 2>&1 </dev/null)"
+		scan_code=$?
+		if [[ $scan_code -eq $leak_code ]]; then
+			echo "$scan_out"
+			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($range); findings above are redacted."
+			status=1
+		elif [[ $scan_code -ne 0 ]]; then
+			echo "$scan_out"
+			echo "pre-push: blocked. The secret scan could not run for $local_ref (gitleaks exit $scan_code)."
 			status=1
 		fi
 	else

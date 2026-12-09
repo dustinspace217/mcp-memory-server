@@ -68,9 +68,13 @@ list_hooks() {
 		done
 		return 0
 	fi
-	# Blob entries only ("100644 blob <sha>\t<name>"); tree entries such as
-	# tests/ and __pycache__/ are skipped, as install.sh skips directories.
-	git -C "$REPO_ROOT" ls-tree "$ref" harness/hooks/ | awk -F'\t' '$1 ~ / blob / {n=$2; sub(/^harness\/hooks\//, "", n); print n}'
+	# Regular files only ("100644 blob <sha>\t<name>", or 100755 if executable):
+	# tree entries such as tests/ and __pycache__/ are skipped, as install.sh
+	# skips directories, and so are symlinks (mode 120000), whose blob is the
+	# link target rather than the content install.sh would copy (FX-5).
+	# core.quotePath=false keeps non-ASCII names unquoted.
+	git -C "$REPO_ROOT" -c core.quotePath=false ls-tree "$ref" harness/hooks/ |
+		awk -F'\t' '$1 ~ /^100(644|755) blob / {n=$2; sub(/^harness\/hooks\//, "", n); print n}'
 }
 
 # repo_copy <name> — print the repo's copy of one hook (working tree or $ref).
