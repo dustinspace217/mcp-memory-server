@@ -430,7 +430,6 @@ describe('in-process McpServer harness (Issue #81)', () => {
 			{ name: 't', entityType: 'note', observations: ['the plain words'] },
 		]);
 		await useFakeVectors();
-		// KNN looks at twice the limit, so limit 2 sees four rows: all four entities.
 		const byMeaning = await searchNodes({ query: 'zebra', limit: 2 });
 		expect(byMeaning.entities.map(e => e.name).sort()).toEqual(['s1', 's2']);
 		expect(byMeaning.nextCursor).toBeNull();
@@ -438,7 +437,38 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		// A text match that fills the page must not hide that others were found.
 		const byText = await searchNodes({ query: 'plain words', limit: 1 });
 		expect(byText.entities.map(e => e.name)).toEqual(['t']);
-		expect(byText.totalCount).toBe(3); // the text match plus the two nearest rows
+		expect(byText.totalCount).toBe(4); // the text match plus the three found by meaning
+	});
+
+	it.each([undefined, 'relevance'])('(h) finds a row of the requested project behind 30 nearer ones of another (order %s)', async (orderBy) => {
+		await store.createEntities(Array.from({ length: 30 }, (_, i) => ({ name: `o${i}`, entityType: 'note', observations: [`near ${i}`] })), 'other');
+		await store.createEntities([{ name: 'mine', entityType: 'note', observations: ['far away'] }], 'own');
+		await useFakeVectors();
+		for (const limit of [undefined, 1]) {
+			const out = await searchNodes({ query: 'zebra stripes', projectId: 'own', orderBy, ...(limit ? { limit } : {}) });
+			expect(out.entities.map(e => e.name)).toEqual(['mine']);
+			expect(out).not.toHaveProperty('rankingDegraded');
+		}
+	});
+
+	it.each([undefined, 'relevance'])('(h) says so when the search by meaning did not run (order %s)', async (orderBy) => {
+		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['near'] }]);
+		await useFakeVectors();
+		const internals = store as unknown as { embeddingPipeline: unknown };
+		const embed = async () => new Float32Array([1, 0]);
+		const broken = {
+			loading: { state: { status: 'loading' }, embed },
+			failed: { state: { status: 'failed' }, embed },
+			'embed returns null': { state: { status: 'ready' }, embed: async () => null },
+			'embed throws': { state: { status: 'ready' }, embed: async () => { throw new Error('test'); } },
+		};
+		for (const [name, pipeline] of Object.entries(broken)) {
+			internals.embeddingPipeline = pipeline;
+			expect((await searchNodes({ query: 'zebra', orderBy })).rankingDegraded, name).toEqual(['vector']);
+		}
+		// Vector search that is switched off is a choice, not a fault, so it is not reported.
+		internals.embeddingPipeline = { state: { status: 'unavailable' }, embed };
+		expect(await searchNodes({ query: 'zebra', orderBy })).not.toHaveProperty('rankingDegraded');
 	});
 
 	it('(h) shows the row that full-text search found, not only newer ones', async () => {

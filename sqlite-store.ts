@@ -67,6 +67,24 @@ import { CORE_RELATION_TYPES, relationTypeKey, RELATION_VOCAB_FIXES } from './re
 import { personalizedPageRank, PPR_ALPHA } from './pagerank.js';
 
 /**
+ * How many of the nearest observations a search by meaning reads. It is more than
+ * the page limit because several can belong to one entity. It has a floor because
+ * the limit says how much to show, not how hard to look: without one, limit 1 read
+ * two rows and reported everything else as not found.
+ *
+ * The floor is higher with a filter, because the vector index knows neither
+ * project nor memoryType: rows of other projects or types are read first and
+ * discarded afterwards. 80 is what the old default limit of 40 read; 200 was
+ * already the floor for memoryType.
+ *
+ * @param limit - Entities per page
+ * @param filtered - True when a project or memoryType filter will discard some of the rows
+ */
+function nearestRowsToRead(limit: number, filtered: boolean): number {
+  return Math.min(Math.max(limit * 2, filtered ? 200 : 80), 500);
+}
+
+/**
  * Checks if a file exists at the given path.
  * Only treats ENOENT (file not found) as "doesn't exist."
  * Permission errors (EACCES), I/O errors (EIO), etc. propagate so they
@@ -148,6 +166,8 @@ export class SqliteStore implements GraphStore {
 
   /** Whether the vec_observations virtual table exists (sqlite-vec loaded successfully). */
   private vecTableExists = false;
+  /** Set by init() when vector search is switched off by configuration; see vectorSearchExpected. */
+  private vectorSearchOff = false;
 
   /** Set to true when SIGTERM/SIGINT received. Tells the embedding sweep to stop. */
   private shuttingDown = false;
@@ -1395,6 +1415,7 @@ export class SqliteStore implements GraphStore {
     // If loading fails (platform incompatibility, missing binary), degrade gracefully
     // to LIKE-only search. The MEMORY_VECTOR_SEARCH env var can disable this entirely.
     if (process.env.MEMORY_VECTOR_SEARCH === 'off') {
+      this.vectorSearchOff = true;
       console.error('Vector search disabled via MEMORY_VECTOR_SEARCH=off');
     } else {
       try {
@@ -3555,17 +3576,13 @@ export class SqliteStore implements GraphStore {
     // If the embedding model is ready, run a KNN search for semantically
     // similar observations. Merge results with LIKE results by entity ID.
     // Vector results fill whatever part of the page LIKE left free.
+    // Assumed lost until it has run to the end, so that no way of failing is missed.
+    let vectorLost = this.vectorSearchExpected();
     if (this.vecTableExists && this.embeddingPipeline.state.status === 'ready') {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
         if (queryEmbedding) {
-          // Request more KNN results than the page limit to account for
-          // duplicates and multiple observations per entity. When memoryType is
-          // set, use a larger k because the post-retrieval filter may discard most
-          // results (e.g., 3 "decision" observations among 1000 total — a sparse
-          // type would be drowned out in the global top-80).
-          const baseK = (limit ?? 40) * 2;
-          const knnK = Math.min(memoryType ? Math.max(baseK, 200) : baseK, 500);
+          const knnK = nearestRowsToRead(limit ?? 40, Boolean(memoryType || normalizedProject));
           const knnRows = this.db.prepare(`
             SELECT observation_id, distance
             FROM vec_observations
@@ -3664,6 +3681,7 @@ export class SqliteStore implements GraphStore {
               entities.push(...vecEntities);
             }
           }
+          vectorLost = false;
         }
       } catch (err: unknown) {
         // Vector search failed -- LIKE results are already in entities, just continue
@@ -3700,14 +3718,25 @@ export class SqliteStore implements GraphStore {
     // Project-scoped searches still exclude cross-project edges, filtered
     // against the PROJECT-WIDE entity set (the scoped-read contract).
     const allRelations = this.getConnectedRelations(allEntityNamesList, asOf);
+    const lost: Pick<PaginatedKnowledgeGraph, 'rankingDegraded'> = vectorLost ? { rankingDegraded: ['vector'] } : {};
     if (normalizedProject) {
       const scopeSet = this.projectEntityNameSet(normalizedProject, asOf);
       const filteredRelations = allRelations.filter(r =>
         scopeSet.has(r.from) && scopeSet.has(r.to)
       );
-      return { entities, relations: filteredRelations, nextCursor, totalCount };
+      return { entities, relations: filteredRelations, nextCursor, totalCount, ...lost };
     }
-    return { entities, relations: allRelations, nextCursor, totalCount };
+    return { entities, relations: allRelations, nextCursor, totalCount, ...lost };
+  }
+
+  /**
+   * Whether a search should have semantic matches, so that their absence is a fault
+   * the caller must hear about: the model is loading or has failed, or the vector
+   * extension did not load. False only when MEMORY_VECTOR_SEARCH=off, because a
+   * chosen setting is not a fault, and a flag on every answer would be ignored.
+   */
+  private vectorSearchExpected(): boolean {
+    return this.embeddingPipeline.state.status !== 'unavailable' || !this.vectorSearchOff;
   }
 
   /**
@@ -3818,13 +3847,13 @@ export class SqliteStore implements GraphStore {
     // walking knnRows best-first and keeping first-seen entity ids ranks each
     // entity by its single best-matching observation.
     let vecIds: number[] = [];
-    const vecStatus = this.embeddingPipeline.state.status;
-    if (this.vecTableExists && vecStatus === 'ready') {
+    // Assumed lost until it has run to the end, as in the recency path.
+    let vectorLost = this.vectorSearchExpected();
+    if (this.vecTableExists && this.embeddingPipeline.state.status === 'ready') {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
         if (queryEmbedding) {
-          const baseK = limit * 2;
-          const knnK = Math.min(memoryType ? Math.max(baseK, 200) : baseK, 500);
+          const knnK = nearestRowsToRead(limit, Boolean(memoryType || normalizedProject));
           const knnRows = this.db.prepare(`
             SELECT observation_id, distance
             FROM vec_observations
@@ -3870,21 +3899,14 @@ export class SqliteStore implements GraphStore {
               }
             }
           }
+          vectorLost = false;
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`Vector candidate list failed (degrading to LIKE+FTS): ${msg}`);
-        degraded.push('vector');
       }
-    } else if (vecStatus !== 'unavailable') {
-      // 'loading' (model still downloading/initializing), 'failed' (circuit
-      // breaker tripped), or a missing vec table with vectors nominally on:
-      // the semantic list SHOULD exist and doesn't — transient degradation the
-      // caller deserves to see. 'unavailable' (MEMORY_VECTOR_SEARCH=off) is
-      // deliberately NOT flagged: chosen configuration is not degradation, and
-      // chronic flag noise would train callers to ignore the flag.
-      degraded.push('vector');
     }
+    if (vectorLost) degraded.push('vector');
 
     // List 4 — ACT-R activation rerank over the candidate UNION (Phase B).
     // LOAD-BEARING CONSTRAINT: activation NEVER nominates — it is computed only

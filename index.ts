@@ -318,7 +318,7 @@ const PaginatedOutputSchema = {
   // contract — a caller can only know to look for a signal the schema names.
   // (Verified 2026-07-04: the SDK does NOT strip undeclared structuredContent
   // keys — an earlier version of this comment claimed key-stripping semantics.)
-  rankingDegraded: z.array(z.enum(['fts', 'vector'])).optional().describe("Present (non-empty) only when orderBy:'relevance' ran but a candidate signal was LOST this call: 'fts' = the BM25 full-text list failed; 'vector' = the semantic KNN list failed or the embedding model was still loading. Degraded runs can MISS results a healthy run would return (treat as partial). Not set when vector search is configured off."),
+  rankingDegraded: z.array(z.enum(['fts', 'vector'])).optional().describe("Present only when part of the search did not run this time: 'vector' = the search by meaning failed or its model was still loading; 'fts' = the full-text search failed (relevance order only). The answer can then MISS entities that exist, so repeat the search before concluding that something is not recorded. Not set when vector search is configured off."),
 };
 
 // search_nodes output: the paginated shape plus the fields shapeSearchResult adds
@@ -334,12 +334,12 @@ const SearchOutputSchema = {
   })),
   relations: z.array(RelationOutputSchema).describe("Relations touching a returned entity, SUPERSEDES first; some are left out when relationsOmitted is present. The partner endpoint may not be in this response: it is a name. With projectId, cross-project relations are excluded."),
   relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. open_nodes returns every relation of an entity."),
-  totalCount: z.number().describe("Matching entities found, returned or not. When it is larger than what you received and nextCursor is null, the rest did not fit: repeat the search with a higher limit or more specific words before concluding that something is not recorded."),
+  totalCount: z.number().describe("Matching entities found, returned or not. When it is larger than what you received and nextCursor is null, the rest did not fit: raise the limit, use more specific words, or in relevance order switch to the default order and its cursor. It is a minimum: the search by meaning reads only the nearest observations, so an equal number does not prove that nothing else exists. With asOf, observations replaced since that date are found only by exact text, not by meaning: try single words, or entity_timeline for one entity."),
 };
 
 const server = new McpServer({
   name: "memory-server",
-  version: "1.7.0",
+  version: "1.8.0",
 });
 
 /**
@@ -581,7 +581,7 @@ server.registerTool(
       cursor: z.string().max(10000).optional().describe("Opaque cursor from a previous response for fetching the next page. Omit for first page. Not compatible with orderBy:'relevance'."),
       limit: z.number().int().min(1).max(100).optional().default(40).describe("Max entities per page (default 40, max 100)"),
       asOf: z.string().datetime({ offset: false }).optional().describe("ISO 8601 UTC timestamp (Z suffix only — no offsets). Returns graph state as it was at this moment. Omit for current state. When paginating, you MUST re-pass the same asOf on every page request — the cursor fingerprint encodes the temporal context, and a mismatched (or missing) asOf on a follow-up page will be rejected with InvalidCursorError. Not compatible with orderBy:'relevance'."),
-      memoryType: z.string().min(1).max(50).optional().describe("Filter results to entities that have at least one observation with this memory_type (e.g., 'decision', 'procedure', 'preference'). Omit to search all types."),
+      memoryType: z.string().min(1).max(50).optional().describe("Return only entities where an observation of this memory_type (e.g., 'decision', 'procedure', 'preference') matches the query, or whose name or type matches it and that have such an observation. Omit to search all types."),
       orderBy: z.enum(['recency', 'relevance']).optional().describe("'recency' (default): updated_at DESC with cursor pagination — the historical behavior. 'relevance': fused ranking (substring + BM25 + vector), returns the top `limit` results with nextCursor always null; rejects cursor and asOf."),
     },
     outputSchema: SearchOutputSchema,
