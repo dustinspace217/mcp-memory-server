@@ -23,8 +23,10 @@
 #             a bad ref and a bad argument are exit 2.
 #   scratch   a small repo made here: --ref follows a symlink and ignores a
 #             dotfile, as install.sh does (WC-5); the installed pre-push hook
-#             is reported when missing or different (FX-1); the secret scan's
-#             commit range with several remotes (FY-1, FY-2).
+#             is reported when missing or different (FX-1); --ref must
+#             not print SYNC over a file it left out or compared with itself
+#             (export-ignore, no hooks, symlinks: AT-1 to AT-3); the secret
+#             scan's commit range with several remotes (FY-1, FY-2).
 #   pre-push  the hook itself, fed the stdin git would send (TA-4): a synced
 #             commit passes, a drifted commit is blocked, a branch deletion is
 #             skipped.
@@ -127,7 +129,7 @@ else
 	bad "control: the path rewrite changed nothing, so the SYNC case is vacuous"
 fi
 
-expect "rewritten deployment -> SYNC, all $total counted" 0 "^SYNC: all $total harness files" -- "$CHECK"
+expect "rewritten deployment -> SYNC, all $total counted" 0 "^SYNC: all $total hook and skill files" -- "$CHECK"
 
 gate="$CLAUDE_HOME/hooks/memory-save-gate.sh"
 cp "$gate" "$TMP/gate.orig"
@@ -159,7 +161,7 @@ rm "$skill/SKILL.md"
 expect "file gone from a deployed skill -> MISSING" 1 "^MISSING  skills/audit-memory/SKILL.md" -- "$CHECK"
 rmdir "$skill"
 expect "skill not deployed at all -> WARN" 0 "^WARN: skills/audit-memory/SKILL.md" -- "$CHECK"
-expect "skill not deployed at all is not counted" 0 "^SYNC: all $((total - 1)) harness files" -- "$CHECK"
+expect "skill not deployed at all is not counted" 0 "^SYNC: all $((total - 1)) hook and skill files" -- "$CHECK"
 mkdir "$skill" && cp "$TMP/skill.orig" "$skill/SKILL.md"
 
 # --- ref: committed content ---------------------------------------------------
@@ -175,7 +177,10 @@ git -C "$REPO_ROOT" ls-tree -r --name-only HEAD harness/hooks/ harness/skills/ |
 		mkdir -p "$(dirname "$target")"
 		git -C "$REPO_ROOT" show "HEAD:$path" | substitute_paths - > "$target"
 	done
-expect "--ref HEAD against a HEAD-built deployment -> SYNC" 0 "^SYNC: .*(at HEAD)" -- "$CHECK" --ref HEAD
+# Counted from what was built, so --ref leaving out the skills would show (TA-4).
+# The depths are the levels install.sh installs from: hooks/<file>, skills/<skill>/<file>.
+head_total=$(($(find "$CLAUDE_HOME/hooks" -maxdepth 1 -type f | wc -l) + $(find "$CLAUDE_HOME/skills" -mindepth 2 -maxdepth 2 -type f | wc -l)))
+expect "--ref HEAD against a HEAD-built deployment -> SYNC, all $head_total counted" 0 "^SYNC: all $head_total hook and skill files.*(at HEAD)" -- "$CHECK" --ref HEAD
 expect "--ref bfe492f (before the #107 sync) -> DIFFERS" 1 "^DIFFERS  hooks/load-l0-context.py" -- "$CHECK" --ref bfe492f
 expect "--ref with an unknown commit -> exit 2" 2 "^ERROR: cannot read commit" -- "$CHECK" --ref no-such-ref
 expect "an unknown argument -> exit 2" 2 "^ERROR: usage" -- "$CHECK" --bogus
@@ -244,7 +249,7 @@ mkdir -p "$CLAUDE_HOME/hooks"
 echo "plain" > "$CLAUDE_HOME/hooks/plain.sh"
 echo "linked" > "$CLAUDE_HOME/hooks/link.sh"
 SC="$S/harness/check-sync.sh"
-expect "scratch: --ref follows a symlink, ignores a dotfile" 0 "^SYNC: all 2 harness files" -- "$SC" --ref HEAD
+expect "scratch: --ref follows a symlink, ignores a dotfile" 0 "^SYNC: all 2 hook and skill files" -- "$SC" --ref HEAD
 echo "older" > "$CLAUDE_HOME/hooks/link.sh"
 expect "scratch: --ref sees drift behind a symlink" 1 "^DIFFERS  hooks/link.sh" -- "$SC" --ref HEAD
 echo "linked" > "$CLAUDE_HOME/hooks/link.sh"
@@ -252,17 +257,60 @@ echo "linked" > "$CLAUDE_HOME/hooks/link.sh"
 expect "scratch: no installed pre-push hook -> WARN, exit 0" 0 "^WARN: no pre-push hook" -- "$SC"
 echo "other" > "$TMP/other-hook"
 ln -s "$TMP/other-hook" "$TMP/scratch-hooks/pre-push"
-expect "scratch: a symlink to another hook -> WARN naming its target" 0 "a symlink to $TMP/other-hook) is not the current" -- "$SC"
+expect "scratch: a symlink to another hook -> WARN naming its target" 0 "a symlink to $TMP/other-hook) differs from .githooks/pre-push in this working tree" -- "$SC"
 cp --remove-destination "$PREPUSH" "$TMP/scratch-hooks/pre-push"
 if [[ "$("$SC")" == *WARN* ]]; then
 	bad "scratch: a current pre-push hook still warns"
 else
 	ok "scratch: a current pre-push hook does not warn"
 fi
+# The setup the README describes: no core.hooksPath, an older plain copy in the
+# clone's own hooks folder (TA-5). git then names that folder relative to the repo
+# root, so the check runs from another folder, where that path leads nowhere. The
+# user's global git config is left out because it may set core.hooksPath too.
+g config --unset core.hooksPath
+mkdir -p "$S/.git/hooks"
+{ cat "$PREPUSH"; echo "# older"; } > "$S/.git/hooks/pre-push"
+expect "scratch: an older plain copy in the default folder -> WARN" 0 "^WARN: $S/.git/hooks/pre-push differs from" -- env -C "$TMP" GIT_CONFIG_GLOBAL=/dev/null "$SC"
+g config core.hooksPath "$TMP/scratch-hooks"
 
-# Remotes: origin, backup, and origin/x, whose refs sit under origin's prefix.
-# `git remote add` may refuse the nested name, so it is written as config.
-for r in origin backup origin/x; do g config "remote.$r.url" "$TMP/none"; done
+# --ref must not print SYNC over a file it did not compare. Each case is a commit
+# on a throwaway branch, checked by name, so main and the working tree stay as
+# they were. commit_as <branch>: commit the edits just made there, then go back.
+commit_as() { g checkout -q -b "$1" && g add -A && g commit -q -m "$1" && g checkout -q main; }
+echo "drifted" > "$S/harness/hooks/plain.sh"
+echo "harness/hooks/plain.sh export-ignore" > "$S/.gitattributes"
+commit_as export-ignore
+expect "scratch: --ref compares a file marked export-ignore" 1 "^DIFFERS  hooks/plain.sh" -- "$SC" --ref export-ignore
+
+mkdir -p "$S/harness/skills/demo" "$CLAUDE_HOME/skills/demo"
+echo "skill" | tee "$S/harness/skills/demo/SKILL.md" > "$CLAUDE_HOME/skills/demo/SKILL.md"
+g mv harness/hooks harness/lifecycle
+commit_as no-hooks
+expect "scratch: a commit with a matching skill but no hooks -> exit 2" 2 "^ERROR: found no hook files" -- "$SC" --ref no-hooks
+
+ln -sf "$CLAUDE_HOME/hooks/plain.sh" "$S/harness/hooks/plain.sh"
+commit_as file-link-out
+expect "scratch: a hook that links to its deployed copy -> exit 2" 2 "^ERROR: harness/hooks/plain.sh .*leads out of the repo" -- "$SC" --ref file-link-out
+
+g mv harness/hooks harness/lifecycle
+ln -s "$CLAUDE_HOME/hooks" "$S/harness/hooks"
+commit_as folder-link-out
+expect "scratch: a hooks folder that links to the deployed one -> exit 2" 2 "^ERROR: harness/hooks .*leads out of the repo" -- "$SC" --ref folder-link-out
+
+ln -s ../../no-such-file "$S/harness/hooks/broken.sh"
+commit_as broken-link
+expect "scratch: a broken hook symlink -> exit 2" 2 "^ERROR: harness/hooks/broken.sh .*broken symlink" -- "$SC" --ref broken-link
+
+mkdir -p "$S/harness/skills"
+ln -s ../../no-such-folder "$S/harness/skills/demo"
+commit_as broken-skill
+expect "scratch: a broken skill-folder symlink -> exit 2" 2 "^ERROR: harness/skills/demo .*broken symlink" -- "$SC" --ref broken-skill
+
+# Remotes: origin, backup, and two whose refs sit under origin's prefix. Two, so
+# that excluding only the last one listed is caught (TA-1).
+# `git remote add` may refuse the nested names, so they are written as config.
+for r in origin backup origin/x origin/y; do g config "remote.$r.url" "$TMP/none"; done
 g update-ref refs/remotes/origin/main HEAD
 # The commit adds a made-up token, assembled here so this file holds no match
 # for a secret scanner. Only the remotes named in each case have the commit.

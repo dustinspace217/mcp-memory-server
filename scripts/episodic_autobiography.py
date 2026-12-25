@@ -245,7 +245,8 @@ def _format_plan(work, orphans, malformed=0):
              f"{malformed} malformed key(s)."]
     if deferred > 0:
         lines.append(f"# {deferred} deferred: only the first {MAX_PLAN_DAYS} days are listed below; "
-                     f"the rest return in the next plan. Report this count as days left.")
+                     f"the rest return in the next plan. Days left to report = this count "
+                     f"plus any listed days you did not reach.")
     lines.append("")
     if malformed:
         lines.append(f"MALFORMED: {malformed} active obs on `{STORE_ENTITY}` have an unparseable "

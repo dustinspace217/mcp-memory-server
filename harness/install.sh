@@ -94,6 +94,17 @@ check_deps() {
 # Pre-flight summary
 # -----------------------------------------------------------------------------
 
+# count_hooks — print how many hook files install_hooks will install. Uses the
+# same glob and -f test as that function, so the plan counts symlinks and leaves
+# out dotfiles exactly as the install does (find -type f did the opposite, CR-6).
+count_hooks() {
+	local count=0 src
+	for src in "$HARNESS_DIR"/hooks/*; do
+		[[ -f "$src" ]] && count=$((count + 1))
+	done
+	echo "$count"
+}
+
 show_plan() {
 	heading "Memory harness installer"
 	cat <<-EOF
@@ -111,7 +122,7 @@ show_plan() {
 	    $SRC_AUDIT_STATE_DIR  →  $AUDIT_STATE_DIR
 
 	  ${C_DIM}Files to install:${C_OFF}
-	    $(find "$HARNESS_DIR/hooks" -maxdepth 1 -type f | wc -l) hooks into $CLAUDE_HOME/hooks/
+	    $(count_hooks) hooks into $CLAUDE_HOME/hooks/
 	    $(find "$HARNESS_DIR/skills" -mindepth 1 -maxdepth 1 -type d | wc -l) skills into $CLAUDE_HOME/skills/
 
 	  ${C_DIM}Existing files will be backed up with suffix:${C_OFF}

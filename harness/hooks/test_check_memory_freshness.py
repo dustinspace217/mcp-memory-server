@@ -2,11 +2,11 @@
 """
 Smoke tests for check-memory-freshness.py (Tier 1 of memory freshness system).
 
-Run:
-    python3 /home/dustin/.claude/hooks/test_check_memory_freshness.py
+Run, from the folder this file is in (it tests the hook next to it):
+    python3 test_check_memory_freshness.py
 
 Or via unittest discovery:
-    python3 -m unittest /home/dustin/.claude/hooks/test_check_memory_freshness.py
+    python3 -m unittest test_check_memory_freshness.py
 
 These tests use a temp SQLite database (so the live memory.db is never
 touched) and monkey-patch ALLOW_LIST_ROOTS / PROJECT_ROOT_BASE_RESOLVED on

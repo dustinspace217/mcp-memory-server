@@ -301,7 +301,9 @@ def test_format_plan_cap():
           [w["day"] for w in again] == [w["day"] for w in work[cap:]])
     check("a plan within the cap mentions no deferral",
           "deferred" not in ea._format_plan(again, orphans, malformed))
-    # A queue of exactly the cap defers nothing (the boundary).
+    # Both sides of the boundary: one day over the cap is deferred, exactly the cap is not.
+    check("one day over the cap is reported as 1 deferred",
+          "# 1 deferred:" in ea._format_plan(work[:cap + 1], [], 0))
     check("a queue of exactly the cap defers nothing",
           "deferred" not in ea._format_plan(work[:cap], [], 0))
     conn.close()

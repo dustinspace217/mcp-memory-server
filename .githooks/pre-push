@@ -12,7 +12,8 @@
 # Do not point core.hooksPath at .githooks: then any branch you check out
 # (a contributor's PR, say) would supply its own hooks and run them on your
 # machine (QA 2026-12-09 SA-1). A copied hook does not update itself; re-copy
-# after this file changes (check-sync.sh warns while the two differ).
+# after this file changes (check-sync.sh, which this hook runs, warns while the
+# two differ; a clone with no hook at all gets no warning when it pushes).
 # Override once, deliberately: git push --no-verify
 #
 # Receives: git passes the remote name and URL as $1/$2 ($1 scopes the secret
@@ -74,7 +75,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 			# another remote already has would skip the scan for this one.
 			# --remotes=origin means refs/remotes/origin/*, which also takes in a
 			# remote named "origin/x", so those remotes are excluded by name
-			# (FY-1). If origin itself has a branch x/y, this only scans more.
+			# (FY-1). When pushing to origin, a branch x/y of origin's own then
+			# only means more is scanned. Two gaps remain, both older than FY-1:
+			# pushing to a remote named "origin/x" skips commits on origin's own
+			# branches x/... (CR-5), and after `git remote set-url` the old repo's
+			# refs still count as commits the new one has (AT-6).
 			# Bounded by the number of remotes; their names cannot hold spaces.
 			nested=""
 			while IFS= read -r other; do
