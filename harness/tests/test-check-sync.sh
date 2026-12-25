@@ -27,7 +27,8 @@
 #             not print SYNC over a file it left out or compared with itself
 #             (export-ignore, no hooks, symlinks: AT-1 to AT-3); hooks or skills
 #             deployed without the other (XFA-4); the secret scan's commit range
-#             with several remotes (FY-1, FY-2) or an unlistable one (XFA-5).
+#             with several remotes (FY-1, FY-2), an unlistable one (XFA-5) or a
+#             space in a name (XFN-5); a git failure that gitleaks hides.
 #   pre-push  the hook itself, fed the stdin git would send (TA-4): a synced
 #             commit passes, a drifted commit is blocked, a branch deletion is
 #             skipped.
@@ -394,15 +395,16 @@ printf 'token = "%s%s"\n' "ghp_" "$(printf 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8
 g add -A && g commit -q -m "adds the token"
 tip="$(g rev-parse HEAD)"
 push_line="refs/heads/new $tip refs/heads/new $zero"
-# spush <PATH prefix> — the hook in the scratch repo, pushing a new branch to origin.
-spush() { (cd "$S" && PATH="$1$PATH" "$S/.githooks/pre-push" origin url <<<"$push_line"); }
-# in_range <label> <yes|no> — run the hook with the stub scanner, then ask git
+# spush <PATH prefix> [remote] — the hook in the scratch repo, pushing a new branch
+# to origin or to the given remote name or path.
+spush() { (cd "$S" && PATH="$1$PATH" "$S/.githooks/pre-push" "${2:-origin}" url <<<"$push_line"); }
+# in_range <label> <yes|no> [remote] — run the hook with the stub scanner, then ask git
 # which commits the range it was given holds, and check whether the tip is one.
 in_range() {
 	local opts commits got=no
 	local -a args
 	: > "$STUB_LOG"
-	spush "$TMP/bin:" >/dev/null 2>&1
+	spush "$TMP/bin:" "${3:-origin}" >/dev/null 2>&1
 	opts="$(sed -n 's/.*--log-opts=\(.*\) --no-banner.*/\1/p' "$STUB_LOG")"
 	# Split at spaces, as gitleaks does, but without the shell expanding the /*.
 	read -ra args <<<"$opts"
@@ -430,6 +432,40 @@ g config remote.backup.fetch "::bad"
 in_range "scratch: when git cannot list the remotes, the commit is still scanned" yes
 expect "scratch: when git cannot list the remotes, the hook says so" 0 "WARNING: git could not list" -- spush "$TMP/bin:"
 g config --unset remote.backup.fetch
+
+# gitleaks splits the range at spaces, so a name that holds one cannot be part of it
+# (XFN-5): another remote under origin's name, then a push straight to a path.
+g config "remote.origin/my copy.url" "$TMP/none"
+in_range "scratch: with a remote named 'origin/my copy', the commit is scanned" yes
+expect "scratch: with a remote named 'origin/my copy', the hook says why" 0 "WARNING: .* holds a space" -- spush "$TMP/bin:"
+if command -v gitleaks >/dev/null 2>&1; then
+	expect "scratch: real gitleaks finds the token despite 'origin/my copy'" 1 "possible secret in refs/heads/new" -- spush ""
+	expect "scratch: real gitleaks finds the token in a push to a path with a space" 1 "possible secret in refs/heads/new" -- spush "" "$TMP/my repo"
+fi
+g config --remove-section "remote.origin/my copy"
+in_range "scratch: a push to a path with a space is scanned" yes "$TMP/my repo"
+expect "scratch: a push to a path with a space says why" 0 "WARNING: .* holds a space" -- spush "$TMP/bin:" "$TMP/my repo"
+# A space in a remote that is not part of the range changes nothing.
+g config "remote.my fork.url" "$TMP/none"
+if spush "$TMP/bin:" 2>&1 | grep -q WARNING; then
+	bad "scratch: an unrelated remote with a space triggers the full scan"
+else
+	ok "scratch: an unrelated remote with a space does not trigger the full scan"
+fi
+g config --remove-section "remote.my fork"
+
+# gitleaks exits 0 when the git log it runs fails. A git that fails only for `log`
+# shows whether the hook notices, with the real scanner, whose wording it relies on.
+if command -v gitleaks >/dev/null 2>&1; then
+	mkdir -p "$TMP/badgit"
+	cat > "$TMP/badgit/git" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do [[ "\$a" == log ]] && { echo "fatal: made-up failure" >&2; exit 128; }; done
+exec "$(command -v git)" "\$@"
+STUB
+	chmod +x "$TMP/badgit/git"
+	expect "scratch: a git failure inside gitleaks blocks as could-not-run" 1 "secret scan could not run" -- spush "$TMP/badgit:"
+fi
 g update-ref refs/remotes/origin/main "$tip"
 in_range "scratch: a commit origin already has is not scanned again" no
 

@@ -45,7 +45,7 @@ if [[ ! -x "$check" ]]; then
 fi
 
 status=0
-leak_code=42   # gitleaks exits with this on a finding; any other non-zero is a failed scan
+leak_code=42   # gitleaks exits with this on a finding; any other non-zero is a failed scan (so can 0 be, see below)
 # Bounded by the refs in this push (git sends one line per ref).
 while read -r local_ref local_sha remote_ref remote_sha; do
 	[[ -n "${local_sha:-}" ]] || continue
@@ -80,21 +80,25 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 			# pushing to a remote named "origin/x" skips commits on origin's own
 			# branches x/... (CR-5), and after `git remote set-url` the old repo's
 			# refs still count as commits the new one has (AT-6).
-			# A third gap: a space in a remote's name (config edited by hand), or in a
-			# path pushed to directly, splits these options. git then fails, gitleaks
-			# reports that as "no leaks", and the push goes through unscanned (XFN-5).
-			# If git cannot list the remotes, leave nothing out: scan all of the ref's
-			# history (XFA-5).
-			if remotes="$(git remote)"; then
-				nested=""
-				# Bounded by the number of remotes.
-				while IFS= read -r other; do
-					[[ "$other" == "$remote_name"/* ]] && nested+="--exclude=$other/* "
-				done <<<"$remotes"
-				range="$local_sha --not $nested--remotes=$remote_name"
-			else
-				echo "pre-push: WARNING: git could not list this clone's remotes, so all of $local_ref is scanned, not only its new commits."
+			# Two cases cannot be put into a range, so nothing is left out and all of
+			# the ref's history is scanned: git cannot list the remotes (XFA-5), or a
+			# name that belongs in the range holds a space (in a hand-edited config, or
+			# a path pushed to directly). gitleaks splits the options at spaces (XFN-5).
+			nested=""
+			why_all=""
+			remotes="$(git remote)" || why_all="git could not list this clone's remotes"
+			# Bounded by the number of remotes. The remote's own name goes through the
+			# same space test as the ones nested under it.
+			while IFS= read -r other; do
+				[[ "$other" == "$remote_name" || "$other" == "$remote_name"/* ]] || continue
+				[[ "$other" == *" "* ]] && why_all="the remote name or path '$other' holds a space"
+				[[ "$other" == "$remote_name" ]] || nested+="--exclude=$other/* "
+			done <<<"$remote_name"$'\n'"$remotes"
+			if [[ -n "$why_all" ]]; then
+				echo "pre-push: WARNING: $why_all, so all of $local_ref is scanned, not only its new commits."
 				range="$local_sha"
+			else
+				range="$local_sha --not $nested--remotes=$remote_name"
 			fi
 		else
 			range="$remote_sha..$local_sha"
@@ -105,7 +109,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 			echo "$scan_out"
 			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($range); findings above are redacted."
 			status=1
-		elif [[ $scan_code -ne 0 ]]; then
+		elif [[ $scan_code -ne 0 || "$scan_out" == *"stderr is not empty"* ]]; then
+			# The text is gitleaks' own (8.30.1): it gives up when the git log it runs
+			# prints an error or a warning, yet reports no leaks and exits 0. It does
+			# not notice a git that fails without printing anything.
 			echo "$scan_out"
 			echo "pre-push: blocked. The secret scan could not run for $local_ref (gitleaks exit $scan_code)."
 			status=1
