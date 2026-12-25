@@ -36,14 +36,18 @@ import episodic_autobiography as ea
 import episodic_decay as ed
 
 # Import the load hook by path (hyphenated filename → not importable normally).
+# The repo does not ship it, so on a machine without it `hook` stays None and only the
+# tests that need it are skipped (CR-8, XFA-8).
 HOOK_PATH = os.path.expanduser("~/.claude/hooks/load-episodic-autobiography.py")
-_spec = importlib.util.spec_from_file_location("load_autobio_hook", HOOK_PATH)
-hook = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hook)
-# The hook's chunk-0 path writes a statusline flag file. Point this in-process copy at a
-# scratch file, so a test run cannot leave a false "overflow" warning on the real
-# statusline (it did until 2026-11-30: "needs 9 chunks, 4 configured").
-hook.OVERFLOW_FLAG_PATH = pathlib.Path("/tmp/claude/test-autobiography-overflow.flag")
+hook = None
+if os.path.isfile(HOOK_PATH):
+    _spec = importlib.util.spec_from_file_location("load_autobio_hook", HOOK_PATH)
+    hook = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(hook)
+    # The hook's chunk-0 path writes a statusline flag file. Point this in-process copy at a
+    # scratch file, so a test run cannot leave a false "overflow" warning on the real
+    # statusline (it did until 2026-11-30: "needs 9 chunks, 4 configured").
+    hook.OVERFLOW_FLAG_PATH = pathlib.Path("/tmp/claude/test-autobiography-overflow.flag")
 
 NOW = datetime(2026, 6, 18, tzinfo=timezone.utc)
 PASS, FAIL = 0, 0
@@ -569,6 +573,11 @@ def test_live_hook_smoke():
 
 
 if __name__ == "__main__":
+    needs_hook = {test_load_view_to_render_horizon, test_plan_chunks_basic,
+                  test_plan_chunks_oversized_truncation, test_render_blocks_flags,
+                  test_hook_overflow_warning, test_hook_empty_view, test_hook_import_unavailable,
+                  test_warn_if_slow, test_live_hook_smoke}
+    skipped = 0
     for t in (test_format_roundtrip, test_read_stored_malformed, test_plan_work,
               test_plan_work_era_create, test_plan_work_zombie_fresh, test_load_view,
               test_load_view_to_render_horizon, test_plan_work_late_narrative_on_stored_day,
@@ -577,6 +586,10 @@ if __name__ == "__main__":
               test_plan_chunks_oversized_truncation, test_render_blocks_flags,
               test_hook_overflow_warning, test_hook_empty_view, test_hook_import_unavailable,
               test_warn_if_slow, test_live_hook_smoke):
+        if hook is None and t in needs_hook:
+            print(f"SKIP {t.__name__}: {HOOK_PATH} is not on this machine")
+            skipped += 1
+            continue
         t()
-    print(f"\n{PASS} passed, {FAIL} failed")
+    print(f"\n{PASS} passed, {FAIL} failed" + (f", {skipped} tests skipped" if skipped else ""))
     sys.exit(1 if FAIL else 0)

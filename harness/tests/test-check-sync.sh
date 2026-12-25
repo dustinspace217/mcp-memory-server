@@ -25,8 +25,9 @@
 #             dotfile, as install.sh does (WC-5); the installed pre-push hook
 #             is reported when missing or different (FX-1); --ref must
 #             not print SYNC over a file it left out or compared with itself
-#             (export-ignore, no hooks, symlinks: AT-1 to AT-3); the secret
-#             scan's commit range with several remotes (FY-1, FY-2).
+#             (export-ignore, no hooks, symlinks: AT-1 to AT-3); hooks or skills
+#             deployed without the other (XFA-4); the secret scan's commit range
+#             with several remotes (FY-1, FY-2) or an unlistable one (XFA-5).
 #   pre-push  the hook itself, fed the stdin git would send (TA-4): a synced
 #             commit passes, a drifted commit is blocked, a branch deletion is
 #             skipped.
@@ -34,6 +35,14 @@
 # Usage: bash harness/tests/test-check-sync.sh   (exit 0 = all pass)
 
 set -uo pipefail
+
+# Forget any repository the caller's environment names. Git sets GIT_DIR and the
+# like when it runs a hook, and they override `git -C`, so the scratch commits,
+# config and refs made below would land in the caller's repository (XFA-1).
+git_vars="$(git rev-parse --local-env-vars)" || exit 2
+# Unquoted on purpose: one variable name per word.
+# shellcheck disable=SC2086
+unset $git_vars
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$HARNESS_DIR/.." && pwd)"
@@ -109,14 +118,21 @@ expect "no deployed dir -> SKIP, exit 0" 0 "^SKIP:" -- "$CHECK"
 
 # shellcheck source=SCRIPTDIR/../paths.sh
 source "$HARNESS_DIR/paths.sh"
-total=0
-for src in "$HARNESS_DIR"/hooks/* "$HARNESS_DIR"/skills/*/*; do
-	[[ -f "$src" ]] || continue
-	target="$CLAUDE_HOME/${src#"$HARNESS_DIR/"}"
-	mkdir -p "$(dirname "$target")"
-	substitute_paths "$src" > "$target"
-	total=$((total + 1))
-done
+# deploy <harness folder> — fill $CLAUDE_HOME from it with install.sh's file
+# selection and path rewrite, and set $deployed to the number of files written.
+deploy() {
+	local src target
+	deployed=0
+	for src in "$1"/hooks/* "$1"/skills/*/*; do
+		[[ -f "$src" ]] || continue
+		target="$CLAUDE_HOME/${src#"$1/"}"
+		mkdir -p "$(dirname "$target")"
+		substitute_paths "$src" > "$target"
+		deployed=$((deployed + 1))
+	done
+}
+deploy "$HARNESS_DIR"
+total=$deployed
 
 changed=0
 for src in "$HARNESS_DIR"/hooks/*; do
@@ -171,16 +187,16 @@ mkdir "$skill" && cp "$TMP/skill.orig" "$skill/SKILL.md"
 # From here on CLAUDE_HOME is the HEAD-built deployment, both while building it
 # (the rewrite writes CLAUDE_HOME into the files) and while checking it.
 export CLAUDE_HOME="$TMP/claude-head"
-git -C "$REPO_ROOT" ls-tree -r --name-only HEAD harness/hooks/ harness/skills/ |
-	while IFS= read -r path; do
-		target="$CLAUDE_HOME/${path#harness/}"
-		mkdir -p "$(dirname "$target")"
-		git -C "$REPO_ROOT" show "HEAD:$path" | substitute_paths - > "$target"
-	done
-# Counted from what was built, so --ref leaving out the skills would show (TA-4).
-# The depths are the levels install.sh installs from: hooks/<file>, skills/<skill>/<file>.
-head_total=$(($(find "$CLAUDE_HOME/hooks" -maxdepth 1 -type f | wc -l) + $(find "$CLAUDE_HOME/skills" -mindepth 2 -maxdepth 2 -type f | wc -l)))
-expect "--ref HEAD against a HEAD-built deployment -> SYNC, all $head_total counted" 0 "^SYNC: all $head_total hook and skill files.*(at HEAD)" -- "$CHECK" --ref HEAD
+# A real checkout of HEAD, so a symlink is installed as the file it points to
+# (XFA-10; `git show` prints the link's target path instead). The count is
+# asserted, so --ref leaving out the skills would show (TA-4).
+if ! { git clone -q --shared --no-checkout "$REPO_ROOT" "$TMP/head" &&
+	git -C "$TMP/head" checkout -q --detach "$(git -C "$REPO_ROOT" rev-parse HEAD)"; }; then
+	echo "REFUSING: could not check out HEAD"
+	exit 2
+fi
+deploy "$TMP/head/harness"
+expect "--ref HEAD against a HEAD-built deployment -> SYNC, all $deployed counted" 0 "^SYNC: all $deployed hook and skill files.*(at HEAD)" -- "$CHECK" --ref HEAD
 expect "--ref bfe492f (before the #107 sync) -> DIFFERS" 1 "^DIFFERS  hooks/load-l0-context.py" -- "$CHECK" --ref bfe492f
 expect "--ref with an unknown commit -> exit 2" 2 "^ERROR: cannot read commit" -- "$CHECK" --ref no-such-ref
 expect "an unknown argument -> exit 2" 2 "^ERROR: usage" -- "$CHECK" --bogus
@@ -238,6 +254,11 @@ ln -s ../../lib/real.sh "$S/harness/hooks/link.sh"
 echo "hidden" > "$S/harness/hooks/.hidden"
 g() { git -C "$S" "$@"; }
 g init -q -b main
+# Stop before the first config change or commit if git would act on another repository.
+if [[ "$(g rev-parse --show-toplevel --absolute-git-dir)" != "$(realpath "$S")"$'\n'"$(realpath "$S")/.git" ]]; then
+	echo "REFUSING: git does not treat $S as its own repository"
+	exit 2
+fi
 g config user.name test
 g config user.email test@example.invalid
 g config commit.gpgsign false
@@ -256,14 +277,23 @@ echo "linked" > "$CLAUDE_HOME/hooks/link.sh"
 
 expect "scratch: no installed pre-push hook -> WARN, exit 0" 0 "^WARN: no pre-push hook" -- "$SC"
 echo "other" > "$TMP/other-hook"
+chmod +x "$TMP/other-hook"
 ln -s "$TMP/other-hook" "$TMP/scratch-hooks/pre-push"
 expect "scratch: a symlink to another hook -> WARN naming its target" 0 "a symlink to $TMP/other-hook) differs from .githooks/pre-push in this working tree" -- "$SC"
 cp --remove-destination "$PREPUSH" "$TMP/scratch-hooks/pre-push"
-if [[ "$("$SC")" == *WARN* ]]; then
-	bad "scratch: a current pre-push hook still warns"
-else
+# The run must also succeed: a check that crashed prints no WARN either (XFA-11).
+if out="$("$SC" 2>&1)" && [[ "$out" == SYNC:* && "$out" != *WARN* ]]; then
 	ok "scratch: a current pre-push hook does not warn"
+else
+	bad "scratch: a current pre-push hook still warns, or the check failed ($out)"
 fi
+chmod -x "$TMP/scratch-hooks/pre-push"
+expect "scratch: a pre-push hook that is not executable -> WARN" 0 "^WARN: .*not executable" -- "$SC"
+ln -sf "$S/.githooks/pre-push" "$TMP/scratch-hooks/pre-push"
+expect "scratch: a link to the repo's own .githooks -> WARN" 0 "^WARN: .*not a copy" -- "$SC"
+g config core.hooksPath .githooks
+expect "scratch: core.hooksPath set to .githooks -> WARN" 0 "^WARN: .*not a copy" -- "$SC"
+g config core.hooksPath "$TMP/scratch-hooks"
 # The setup the README describes: no core.hooksPath, an older plain copy in the
 # clone's own hooks folder (TA-5). git then names that folder relative to the repo
 # root, so the check runs from another folder, where that path leads nowhere. The
@@ -271,6 +301,7 @@ fi
 g config --unset core.hooksPath
 mkdir -p "$S/.git/hooks"
 { cat "$PREPUSH"; echo "# older"; } > "$S/.git/hooks/pre-push"
+chmod +x "$S/.git/hooks/pre-push"
 expect "scratch: an older plain copy in the default folder -> WARN" 0 "^WARN: $S/.git/hooks/pre-push differs from" -- env -C "$TMP" GIT_CONFIG_GLOBAL=/dev/null "$SC"
 g config core.hooksPath "$TMP/scratch-hooks"
 
@@ -291,21 +322,41 @@ expect "scratch: a commit with a matching skill but no hooks -> exit 2" 2 "^ERRO
 
 ln -sf "$CLAUDE_HOME/hooks/plain.sh" "$S/harness/hooks/plain.sh"
 commit_as file-link-out
-expect "scratch: a hook that links to its deployed copy -> exit 2" 2 "^ERROR: harness/hooks/plain.sh .*leads out of the repo" -- "$SC" --ref file-link-out
+expect "scratch: a hook that links to its deployed copy -> exit 2" 2 "^ERROR: harness/hooks/plain.sh .*not in the repo" -- "$SC" --ref file-link-out
 
 g mv harness/hooks harness/lifecycle
 ln -s "$CLAUDE_HOME/hooks" "$S/harness/hooks"
 commit_as folder-link-out
-expect "scratch: a hooks folder that links to the deployed one -> exit 2" 2 "^ERROR: harness/hooks .*leads out of the repo" -- "$SC" --ref folder-link-out
+expect "scratch: a hooks folder that links to the deployed one -> exit 2" 2 "^ERROR: harness/hooks .*not in the repo" -- "$SC" --ref folder-link-out
 
-ln -s ../../no-such-file "$S/harness/hooks/broken.sh"
-commit_as broken-link
-expect "scratch: a broken hook symlink -> exit 2" 2 "^ERROR: harness/hooks/broken.sh .*broken symlink" -- "$SC" --ref broken-link
+# This one works in the working tree, where install.sh follows it, but not in the
+# unpacked commit (XFK-2).
+echo "outside" > "$TMP/outside.sh"
+ln -s ../../../outside.sh "$S/harness/hooks/beside.sh"
+commit_as relative-link-out
+expect "scratch: a relative link to a file beside the repo -> exit 2" 2 "^ERROR: harness/hooks/beside.sh .*not in the repo" -- "$SC" --ref relative-link-out
 
 mkdir -p "$S/harness/skills"
 ln -s ../../no-such-folder "$S/harness/skills/demo"
 commit_as broken-skill
-expect "scratch: a broken skill-folder symlink -> exit 2" 2 "^ERROR: harness/skills/demo .*broken symlink" -- "$SC" --ref broken-skill
+expect "scratch: a broken skill-folder symlink -> exit 2" 2 "^ERROR: harness/skills/demo .*not in the repo" -- "$SC" --ref broken-skill
+
+chmod 000 "$CLAUDE_HOME/hooks/plain.sh"
+expect "scratch: an unreadable deployed file -> exit 2, not DIFFERS" 2 "^ERROR: cannot read" -- "$SC"
+chmod 644 "$CLAUDE_HOME/hooks/plain.sh"
+
+# Hooks and skills are deployed separately, so one can be missing without the
+# other. no-hooks-home has the skill only, edited; empty-home has nothing.
+mkdir -p "$S/harness/skills/demo" "$TMP/no-hooks-home/skills/demo"
+echo "skill" > "$S/harness/skills/demo/SKILL.md"
+echo "edited" > "$TMP/no-hooks-home/skills/demo/SKILL.md"
+expect "scratch: an edited skill counts without a deployed hooks folder" 1 "^DIFFERS  skills/demo/SKILL.md" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
+rm "$TMP/no-hooks-home/skills/demo/SKILL.md" && rmdir "$TMP/no-hooks-home/skills/demo"
+expect "scratch: only other skills deployed -> SKIP, exit 0" 0 "^SKIP: none of" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
+rm "$S/harness/skills/demo/SKILL.md"
+rm "$TMP/scratch-hooks/pre-push"
+expect "scratch: nothing deployed still warns about a missing pre-push hook" 0 "^WARN: no pre-push hook" -- env CLAUDE_HOME="$TMP/empty-home" "$SC"
+cp "$PREPUSH" "$TMP/scratch-hooks/pre-push"
 
 # Remotes: origin, backup, and two whose refs sit under origin's prefix. Two, so
 # that excluding only the last one listed is caught (TA-1).
@@ -323,14 +374,20 @@ spush() { (cd "$S" && PATH="$1$PATH" "$S/.githooks/pre-push" origin url <<<"$pus
 # in_range <label> <yes|no> — run the hook with the stub scanner, then ask git
 # which commits the range it was given holds, and check whether the tip is one.
 in_range() {
-	local opts got=no
+	local opts commits got=no
+	local -a args
 	: > "$STUB_LOG"
 	spush "$TMP/bin:" >/dev/null 2>&1
 	opts="$(sed -n 's/.*--log-opts=\(.*\) --no-banner.*/\1/p' "$STUB_LOG")"
-	# Unquoted on purpose: the options are separated by spaces, as gitleaks splits them.
-	# shellcheck disable=SC2086
-	[[ -n "$opts" ]] && g rev-list $opts | grep -q "$tip" && got=yes
-	if [[ -n "$opts" && "$got" == "$2" ]]; then ok "$1"; else bad "$1 (range '$opts', tip in range: $got)"; fi
+	# Split at spaces, as gitleaks does, but without the shell expanding the /*.
+	read -ra args <<<"$opts"
+	# A range git rejects holds no commits either, so it must not pass as "no" (XFA-11).
+	if [[ -z "$opts" ]] || ! commits="$(g rev-list "${args[@]}")"; then
+		bad "$1 (no usable range: '$opts')"
+		return
+	fi
+	grep -q "$tip" <<<"$commits" && got=yes
+	if [[ "$got" == "$2" ]]; then ok "$1"; else bad "$1 (range '$opts', tip in range: $got)"; fi
 }
 in_range "scratch: a commit no remote has is scanned" yes
 g update-ref refs/remotes/backup/main "$tip"
@@ -343,6 +400,11 @@ if command -v gitleaks >/dev/null 2>&1; then
 else
 	echo "SKIP  scratch: gitleaks is not installed, so the real scan was not run"
 fi
+# A fetch setting git cannot parse makes `git remote` fail (XFA-5).
+g config remote.backup.fetch "::bad"
+in_range "scratch: when git cannot list the remotes, the commit is still scanned" yes
+expect "scratch: when git cannot list the remotes, the hook says so" 0 "WARNING: git could not list" -- spush "$TMP/bin:"
+g config --unset remote.backup.fetch
 g update-ref refs/remotes/origin/main "$tip"
 in_range "scratch: a commit origin already has is not scanned again" no
 

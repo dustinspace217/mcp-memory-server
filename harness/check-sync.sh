@@ -6,7 +6,8 @@
 # paths exactly as install.sh would (substitute_paths from paths.sh) and compare
 # the result byte for byte with the deployed copy under $CLAUDE_HOME. Prints
 # one line per file that differs or is not deployed, then a summary line. Also
-# warns when this clone's pre-push hook is missing or differs from this branch's.
+# warns when this clone's pre-push hook is missing, cannot run, is not a copy, or
+# differs from this branch's.
 # That warning needs this script to run, and only the repo's own pre-push hook
 # runs it by itself: a clone with no hook, or with some other hook, pushes
 # without any warning until someone runs this script by hand.
@@ -17,11 +18,11 @@
 # whatever happens to be in the working tree (QA 2026-12-09 CR-1/XFA-1:
 # a synced but uncommitted tree let a drifted commit through). Honors
 # CLAUDE_HOME / WORKSPACE_BASE / AUDIT_STATE_DIR like install.sh does.
-# Returns (exit code): 0 = every file in sync, or SKIP (no deployed hooks on
-# this machine); 1 = at least one file differs or is missing; 2 = the check
+# Returns (exit code): 0 = every file in sync, or SKIP (nothing deployed on
+# this machine to compare); 1 = at least one file differs or is missing; 2 = the check
 # could not run (bad argument, unreadable commit, a path paths.sh refuses, a
-# symlink with nothing in the repo to compare, or zero hook files found, which
-# would otherwise read as a vacuous "all in sync").
+# symlink with nothing in the repo to compare, a file that cannot be read, or
+# zero hook files found, which would otherwise read as a vacuous "all in sync").
 #
 # Why byte comparison: a line-count comparison missed real drift during the
 # 2026-12-08 review (memory-save-gate.sh had equal line counts in both copies
@@ -58,10 +59,38 @@ if [[ $# -gt 0 ]]; then
 	fi
 fi
 
-DEPLOYED_DIR="$CLAUDE_HOME/hooks"
-if [[ ! -d "$DEPLOYED_DIR" ]]; then
-	echo "SKIP: no deployed hooks at $DEPLOYED_DIR (nothing to compare on this machine)"
-	exit 0
+# Warn when the pre-push hook installed in this clone is absent, not executable
+# (git then ignores it), not a copy but the .githooks file itself (a checked-out
+# branch would supply the hook that runs, SA-1), or different from .githooks/pre-push
+# in the working tree. It is a hand-made copy, so nothing else notices (FX-1). Which
+# of two different ones is newer is not known here: on an older branch it can be the
+# installed one, so the message must not say to replace it (AT-5). A warning only,
+# since the hook says nothing about the files compared below. First of all the
+# checks, so a machine with nothing deployed gets it too (XFK-3). git names the
+# hooks folder (a linked worktree shares its main clone's) relative to the repo root
+# unless it lies elsewhere. Outside a git clone there is no hook to check.
+if hook="$(git -C "$REPO_ROOT" rev-parse --git-path hooks/pre-push 2>/dev/null)"; then
+	[[ "$hook" == /* ]] || hook="$REPO_ROOT/$hook"
+	see="(harness/README.md, Updating the harness)"
+	# Name a symlink's target: a plain cp would overwrite that file instead.
+	link=""
+	[[ -L "$hook" ]] && link=" (a symlink to $(readlink "$hook"))"
+	if [[ ! -f "$hook" ]]; then
+		echo "WARN: no pre-push hook at $hook, so pushes from this clone are not checked $see."
+	elif [[ "$(realpath "$hook")" == */.githooks/pre-push ]]; then
+		echo "WARN: $hook$link is not a copy but the .githooks file itself, so any branch you check out supplies the hook that runs. Install a copy $see."
+	elif [[ ! -x "$hook" ]]; then
+		echo "WARN: $hook$link is not executable, so git ignores it and pushes from this clone are not checked (chmod +x it)."
+	elif ! cmp -s "$REPO_ROOT/.githooks/pre-push" "$hook"; then
+		echo "WARN: $hook$link differs from .githooks/pre-push in this working tree. Compare the two before copying: on an older branch the installed one may be the newer $see."
+	fi
+fi
+
+# Hooks and skills can be deployed one without the other. Without the hooks folder
+# the skills are still compared (XFA-4).
+if [[ ! -d "$CLAUDE_HOME/hooks" ]]; then
+	echo "SKIP: no deployed hooks at $CLAUDE_HOME/hooks, so no hook files are compared."
+	[[ -d "$CLAUDE_HOME/skills" ]] || exit 0
 fi
 
 # The harness/ folder to compare: this clone's working tree, or with --ref the
@@ -90,46 +119,20 @@ src_dir="$root/harness"
 
 # Stop on a symlink that leaves nothing in the repo to compare. One that leads
 # out of the repo can end at the deployed copy, which would then be compared with
-# itself (AT-3); a broken one would be skipped without a word (TA-2). Only links
-# need the test, at each level the loop below walks through. Bounded like that
-# loop. realpath on both sides, since the temporary folder may itself sit behind
-# a symlink.
+# itself (AT-3); one that leads nowhere, or nowhere once the commit is unpacked,
+# would be skipped without a word (TA-2, XFK-2). Only links need the test, at each
+# level the loop below walks through. Bounded like that loop. realpath on both
+# sides, since the temporary folder may itself sit behind a symlink.
 real_root="$(realpath "$root")" || exit 2
 for src in "$src_dir" "$src_dir"/{hooks,skills} "$src_dir"/hooks/* "$src_dir"/skills/* "$src_dir"/skills/*/*; do
 	[[ -L "$src" ]] || continue
-	if [[ ! -e "$src" ]]; then
-		problem="is a broken symlink"
-	elif [[ "$(realpath "$src")" != "$real_root"/* ]]; then
-		problem="is a symlink that leads out of the repo"
-	else
-		continue
-	fi
-	echo "ERROR: ${src#"$root/"}${ref:+ at $ref} $problem (to $(readlink "$src")), so it cannot be compared." >&2
+	[[ -e "$src" && "$(realpath "$src")" == "$real_root"/* ]] && continue
+	echo "ERROR: ${src#"$root/"}${ref:+ at $ref} is a symlink to $(readlink "$src"), which is not in the repo, so it cannot be compared." >&2
 	exit 2
 done
 # Refuse up front if paths.sh rejects a configured path, so that failure is an
 # ERROR (exit 2), not a DIFFERS line for every file.
 substitute_paths - </dev/null >/dev/null || exit 2
-
-# Warn when the pre-push hook installed in this clone is absent or differs from
-# .githooks/pre-push in the working tree: it is a hand-made copy, so nothing else
-# notices (FX-1). Which of the two is newer is not known here: on an older branch
-# it can be the installed one, so the message must not say to replace it (AT-5).
-# A warning only, since the hook says nothing about the files compared
-# below. git names the hooks folder (a linked worktree shares its main clone's)
-# relative to the repo root unless it lies elsewhere. Outside a git clone there
-# is no hook to check.
-if hook="$(git -C "$REPO_ROOT" rev-parse --git-path hooks/pre-push 2>/dev/null)"; then
-	[[ "$hook" == /* ]] || hook="$REPO_ROOT/$hook"
-	if [[ ! -f "$hook" ]]; then
-		echo "WARN: no pre-push hook at $hook, so pushes from this clone are not checked (install: harness/README.md, Updating the harness)."
-	elif ! cmp -s "$REPO_ROOT/.githooks/pre-push" "$hook"; then
-		# Name a symlink's target: a plain cp would overwrite that file instead.
-		link=""
-		[[ -L "$hook" ]] && link=" (a symlink to $(readlink "$hook"))"
-		echo "WARN: $hook$link differs from .githooks/pre-push in this working tree. Compare the two before copying: on an older branch the installed one may be the newer (harness/README.md, Updating the harness)."
-	fi
-fi
 
 checked=0
 hooks_found=0
@@ -148,11 +151,18 @@ for src in "$src_dir"/hooks/* "$src_dir"/skills/*/*; do
 		echo "WARN: $name is in the repo, but that skill is not deployed on this machine."
 		continue
 	fi
+	if [[ "$name" == hooks/* ]]; then
+		hooks_found=$((hooks_found + 1))
+		[[ -d "${target%/*}" ]] || continue   # no deployed hooks folder: the SKIP line above says so
+	fi
 	checked=$((checked + 1))
-	[[ "$name" == hooks/* ]] && hooks_found=$((hooks_found + 1))
 	if [[ ! -f "$target" ]]; then
 		echo "MISSING  $name (in the repo, not deployed at $target)"
 		drifted=$((drifted + 1))
+	elif [[ ! -r "$src" || ! -r "$target" ]]; then
+		# Not drift, so not DIFFERS: copying one over the other is no remedy (XFK-4).
+		echo "ERROR: cannot read $src or $target" >&2
+		exit 2
 	elif ! substitute_paths "$src" | cmp -s - "$target"; then
 		echo "DIFFERS  $name (repo copy${ref:+ at $ref} vs $target)"
 		drifted=$((drifted + 1))
@@ -164,6 +174,10 @@ done
 if [[ $hooks_found -eq 0 ]]; then
 	echo "ERROR: found no hook files under harness/hooks${ref:+ at $ref}" >&2
 	exit 2
+fi
+if [[ $checked -eq 0 ]]; then
+	echo "SKIP: none of this repo's hooks or skills are deployed on this machine."
+	exit 0
 fi
 if [[ $drifted -gt 0 ]]; then
 	echo "check-sync: $drifted of $checked hook and skill files differ from the deployed copies${ref:+ (at $ref)}."
