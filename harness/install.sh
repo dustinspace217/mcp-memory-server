@@ -174,7 +174,7 @@ install_file_with_substitution() {
 	if [[ $DRY_RUN -eq 1 ]]; then
 		say "  ${C_DIM}[dry-run] sed-substitute $src → $target${C_OFF}"
 		[[ "$make_exec" == "1" ]] && say "  ${C_DIM}[dry-run] chmod +x $target${C_OFF}"
-		return
+		return 0
 	fi
 	substitute_paths "$src" > "$target"
 	if [[ "$make_exec" == "1" ]]; then
