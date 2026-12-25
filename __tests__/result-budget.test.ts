@@ -52,7 +52,7 @@ describe('rankObservations', () => {
 	it('finds every query word whatever its accents, punctuation or case', () => {
 		const row = obs('Voil\u00e0: the proven\u00e7al side-door', 1);
 		for (const query of ['voila', 'side door', 'PROVENCAL voila']) {
-			expect(rankObservations('e', [obs('newer', 9), row], query, undefined, NO_HITS)[0]).toEqual({ o: row, direct: true });
+			expect(rankObservations('e', [obs('newer', 9), row], query, undefined, NO_HITS)[0]).toMatchObject({ o: row, direct: true });
 		}
 		// A word that is missing, and a query with no words at all, match nothing.
 		for (const query of ['voila window', '--']) {
@@ -174,6 +174,23 @@ describe('shapeSearchResult', () => {
 			'2026-01-09 [status] summary: the summary',
 			'2026-01-08 [fact] (until 2026-02-03) was true',
 		]);
+	});
+
+	it('hints at the matches that did not fit before newer rows, and counts them', () => {
+		// Days 1 to 5 match, 6 to 20 do not. Three matches are shown; two are left.
+		const rows = Array.from({ length: 20 }, (_, i) => obs(`${i < 5 ? 'needle' : 'other'} ${i + 1}`, i + 1));
+		const out = shapeSearchResult(page([entity('hub', rows)]), 'needle', undefined, NO_HITS).entities[0];
+		expect(out.observations.map(o => o.content)).toEqual(['needle 5', 'needle 4', 'needle 3']);
+		expect(out.unshownHints!.map(h => h.slice(-8).trim())).toEqual([
+			'needle 2', 'needle 1', 'other 20', 'other 19', 'other 18', 'other 17', 'other 16', 'other 15', 'other 14', 'other 13']);
+		expect(out.unshownMatches).toBe(2);
+	});
+
+	it('does not count the rows of an entity found only by its name as matches', () => {
+		const rows = [1, 2, 3, 4].map(n => obs(`plain ${n}`, n));
+		const out = shapeSearchResult(page([entity('hub', rows)]), 'hub', undefined, NO_HITS).entities[0];
+		expect(out.unshownHints).toEqual(['2026-01-01 [unclassified] plain 1']);
+		expect(out).not.toHaveProperty('unshownMatches');
 	});
 
 	it('never cuts a character in half', () => {

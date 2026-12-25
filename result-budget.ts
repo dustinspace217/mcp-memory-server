@@ -8,8 +8,11 @@
  * that asked sees none of it in the reply.
  *
  * The design was decided on 2026-12-02: at most three observations in full per
- * entity, matches first; one-line hints for the ten newest others; counts by
- * memoryType for the rest; and a size budget over the whole result.
+ * entity, matches first; one-line hints for ten others; counts by memoryType for
+ * the rest; and a size budget over the whole result. That decision gave the hints
+ * to the ten newest. Since the review of 2026-12-24, matches that did not fit come
+ * first, because in an entity with hundreds of rows the newest need not have
+ * anything to do with the query.
  *
  * Pure functions, no DB and no model (same rationale as rank-fusion.ts), so the
  * rules can be tested directly.
@@ -21,7 +24,7 @@ import type { Entity, Observation, PaginatedKnowledgeGraph, Relation } from './t
 /** Most observations of one entity returned with their full text. */
 const FULL_PER_ENTITY = 3;
 
-/** Most one-line hints per entity, taken from the newest observations not shown in full. */
+/** Most one-line hints per entity: matches not shown in full first, then the newest. */
 const HINTS_PER_ENTITY = 10;
 
 /**
@@ -57,8 +60,10 @@ const RELATION_SHARE = 0.25;
 export type ShapedEntity = Entity & {
 	/** All active observations the entity has. */
 	observationCount?: number;
-	/** One line per observation, newest first; see hintLine. */
+	/** One line per observation, matches first, then newest; see hintLine. */
 	unshownHints?: string[];
+	/** How many of the observations not shown in full matched the query, hinted ones included. */
+	unshownMatches?: number;
 	/** How many observations are neither shown nor hinted, by memoryType. */
 	unshownCounts?: Record<string, number>;
 };
@@ -88,6 +93,17 @@ function isNamed(entityName: string, query: string): boolean {
 	return asked.includes(name) || asked.replaceAll(' ', '') === name.replaceAll(' ', '');
 }
 
+/** An observation with the reasons it may be shown; see rankObservations. */
+export type RankedRow = { o: Observation; matched: boolean; direct: boolean };
+
+/** The order in which rows get a hint: matches in rank order, then the others newest first. */
+function hintOrder(rows: readonly RankedRow[]): Observation[] {
+	return [
+		...rows.filter(r => r.matched).map(r => r.o),
+		...rows.filter(r => !r.matched).map(r => r.o).sort(newestFirst),
+	];
+}
+
 /**
  * Orders one entity's observations by how likely each is to be the reason the
  * entity was found, best first.
@@ -108,8 +124,9 @@ function isNamed(entityName: string, query: string): boolean {
  * @param query - The caller's raw search text
  * @param memoryType - The caller's memoryType filter, if any
  * @param semanticHits - Observation content → closeness rank (0 = closest), filled by searchNodes
- * @returns A new array; `direct` marks the rows found by name, by type, by the whole query, by
- *   all its words or by semantic search. They sort before the rest. The input is not modified.
+ * @returns A new array; the input is not modified. `matched` marks the rows found by type, by
+ *   the whole query, by all its words or by semantic search; they sort before the rest. `direct`
+ *   marks those and every row of an entity found by its name.
  */
 export function rankObservations(
 	entityName: string,
@@ -117,7 +134,7 @@ export function rankObservations(
 	query: string,
 	memoryType: string | undefined,
 	semanticHits: ReadonlyMap<string, number>,
-): { o: Observation; direct: boolean }[] {
+): RankedRow[] {
 	const phrase = query.trim().toLowerCase();
 	// Words of one or two letters match almost any text, so they carry no signal.
 	const words = [...new Set(phrase.split(/\s+/).filter(w => w.length > 2))];
@@ -132,9 +149,10 @@ export function rankObservations(
 		const plain = required.length > 0 ? wordsOf(o.content) : '';
 		const every = required.length > 0 && required.every(w => plain.includes(` ${w} `)) ? 1 : 0;
 		const closeness = -(semanticHits.get(o.content) ?? Infinity);
+		const matched = typed === 1 || whole === 1 || every === 1 || closeness > -Infinity;
 		return {
-			o,
-			direct: byName || typed === 1 || whole === 1 || every === 1 || closeness > -Infinity,
+			o, matched,
+			direct: byName || matched,
 			keys: [typed, whole, every, closeness, words.filter(w => text.includes(w)).length],
 		};
 	});
@@ -145,7 +163,7 @@ export function rankObservations(
 		}
 		return newestFirst(a.o, b.o);
 	});
-	return keyed.map(({ o, direct }) => ({ o, direct }));
+	return keyed.map(({ o, matched, direct }) => ({ o, matched, direct }));
 }
 
 /** Characters an item adds to a JSON array: its own text plus the separating comma. */
@@ -217,8 +235,8 @@ function takeInRounds(queues: readonly (readonly unknown[])[], taken: number[], 
 
 /**
  * Turns a store result into what search_nodes returns. Per entity: up to three
- * observations in full, matches first; one-line hints for the ten newest others;
- * counts by memoryType for the rest. An entity with three or fewer observations
+ * observations in full, matches first; one-line hints for ten others, again matches
+ * first; counts by memoryType for the rest. An entity with three or fewer observations
  * keeps them all and gains no fields, as long as the budget allows.
  *
  * What the budget cuts is not lost silently: a full text that does not fit can
@@ -254,45 +272,44 @@ export function shapeSearchResult(
 	// The space everything else shares: the budget minus the entities with no text,
 	// each priced as if all its observations ended up in the counts.
 	const shells = result.entities.map(e => ({
-		...e, observations: [], observationCount: e.observations.length, unshownHints: [], unshownCounts: countByType(e.observations),
+		...e, observations: [], observationCount: e.observations.length, unshownHints: [], unshownMatches: e.observations.length, unshownCounts: countByType(e.observations),
 	}));
 	const space = budget - JSON.stringify({ ...outer, entities: shells }).length;
 
+	const ranked = result.entities.map(e => rankObservations(e.name, e.observations, query, memoryType, semanticHits));
+
 	// Hold back room for hints, but no more than they could use.
-	const hintsWanted = result.entities
-		.filter(e => e.observations.length > FULL_PER_ENTITY)
-		.flatMap(e => [...e.observations].sort(newestFirst).slice(0, HINTS_PER_ENTITY))
+	const hintsWanted = ranked
+		.filter(rows => rows.length > FULL_PER_ENTITY)
+		.flatMap(rows => hintOrder(rows).slice(0, HINTS_PER_ENTITY))
 		.reduce((sum, o) => sum + cost(hintLine(o)), 0);
 	const heldBack = Math.min(hintsWanted, budget * HINT_SHARE);
 
 	// Full texts: one for each entity the query names, since its own rows seldom repeat
 	// its name and so match nothing; then direct matches of every entity; then
 	// whatever else fits.
-	const ranked = result.entities.map(e =>
-		rankObservations(e.name, e.observations, query, memoryType, semanticHits).slice(0, FULL_PER_ENTITY));
 	// summary is only for hints; the tool's schema has no such field on observations.
-	const full = ranked.map(rows => rows.map(({ o: { summary: _unused, ...shown } }) => shown));
+	const full = ranked.map(rows => rows.slice(0, FULL_PER_ENTITY).map(({ o: { summary: _unused, ...shown } }) => shown));
 	const shown = result.entities.map(() => 0);
 	const named = full.map((rows, i) => (isNamed(result.entities[i].name, query) ? rows.slice(0, 1) : []));
 	const afterNamed = takeInRounds(named, shown, space - heldBack);
 	const afterMatches = takeInRounds(full.map((rows, i) => rows.filter((_, k) => ranked[i][k].direct)), shown, afterNamed);
 	const afterFull = takeInRounds(full, shown, afterMatches);
 
-	const unshown = result.entities.map((e, i) => {
-		const inFull = new Set(ranked[i].slice(0, shown[i]).map(r => r.o));
-		return e.observations.filter(o => !inFull.has(o)).sort(newestFirst);
-	});
+	const unshown = ranked.map((rows, i) => hintOrder(rows.slice(shown[i])));
 	const hints = unshown.map(rows => rows.slice(0, HINTS_PER_ENTITY).map(hintLine));
 	const hinted = result.entities.map(() => 0);
 	takeInRounds(hints, hinted, afterFull + heldBack);
 
 	const entities = result.entities.map((e, i): ShapedEntity => {
 		const rest = unshown[i].slice(hinted[i]);
+		const unshownMatches = ranked[i].slice(shown[i]).filter(row => row.matched).length;
 		return {
 			...e,
 			observations: full[i].slice(0, shown[i]),
 			...(unshown[i].length > 0 ? { observationCount: e.observations.length } : {}),
 			...(hinted[i] > 0 ? { unshownHints: hints[i].slice(0, hinted[i]) } : {}),
+			...(unshownMatches > 0 ? { unshownMatches } : {}),
 			...(rest.length > 0 ? { unshownCounts: countByType(rest) } : {}),
 		};
 	});

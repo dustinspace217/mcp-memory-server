@@ -526,6 +526,6 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		expect(schema.additionalProperties).toBe(false);
 		expect(schema.properties).toHaveProperty('relationsOmitted');
 		expect(Object.keys(schema.properties.entities.items!.properties))
-			.toEqual(expect.arrayContaining(['observationCount', 'unshownHints', 'unshownCounts']));
+			.toEqual(expect.arrayContaining(['observationCount', 'unshownHints', 'unshownMatches', 'unshownCounts']));
 	});
 });
