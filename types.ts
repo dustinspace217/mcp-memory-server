@@ -594,7 +594,8 @@ export interface GraphStore {
    *    LIKE/FTS/vector lists, top-k, no cursor). Incompatible with cursor and asOf — throws.
    *  @param semanticHits - Optional empty map the store fills with the observation texts the
    *    vector search matched (content → rank, 0 = closest). An out-parameter rather than a result
-   *    field, so the result every other caller sees is unchanged. */
+   *    field, so the result every other caller sees is unchanged. Passing it also attaches
+   *    `summary` to the returned observations that have one. */
   searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy, semanticHits?: Map<string, number>): Promise<Readonly<PaginatedKnowledgeGraph>>;
   /** Retrieves specific entities by exact name match plus connected relations.
    *  Non-existent names are silently skipped. Use this instead of readGraph when you

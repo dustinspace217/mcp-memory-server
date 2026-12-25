@@ -48,7 +48,7 @@ import { fileURLToPath } from 'url';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { GraphStore } from '../types.js';
-import { SEARCH_RESULT_CHAR_BUDGET, type FittedSearchResult } from '../result-budget.js';
+import type { ShapedSearchResult } from '../result-budget.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -362,44 +362,56 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		expect('trigger' in setOut).toBe(true);
 	});
 
-	// (h) search_nodes trims a result too large to read
+	// (h) search_nodes shows part of each entity, within a size budget
 	// ------------------------------------------------------------------
 	// Tested through the tool because that is where the failure was: `limit` caps
 	// entities, so one entity with hundreds of observations produced a response
 	// that clients refused.
 	const searchNodes = async (args: Record<string, unknown>) =>
-		(await client.callTool({ name: 'search_nodes', arguments: args })).structuredContent as unknown as FittedSearchResult;
+		(await client.callTool({ name: 'search_nodes', arguments: args })).structuredContent as unknown as ShapedSearchResult;
 
-	it.each(['recency', 'relevance'])('(h) trims an oversized search and keeps the matching row (%s)', async (orderBy) => {
+	it.each(['recency', 'relevance'])('(h) shows three observations of a large entity, the matching row first (%s)', async (orderBy) => {
 		const filler = Array.from({ length: 400 }, (_, i) => `row ${i} ${'x'.repeat(190)}`);
 		await store.createEntities([
 			{ name: 'hub', entityType: 'note', observations: [`the needle ${'z'.repeat(400)}`, ...filler.slice(0, 99)] },
 		]);
 		await store.addObservations([{ entityName: 'hub', contents: filler.slice(99) }]);
-		const whole = await store.searchNodes('needle', undefined, { limit: 5 });
-		expect(JSON.stringify(whole).length).toBeGreaterThan(SEARCH_RESULT_CHAR_BUDGET);
 
 		const out = await searchNodes({ query: 'needle', limit: 5, orderBy });
-		expect(JSON.stringify(out).length).toBeLessThanOrEqual(SEARCH_RESULT_CHAR_BUDGET);
-		expect(out.entities[0].observations[0].content).toContain('the needle');
-		expect(out.entities[0].observationsOmitted).toBe(401 - out.entities[0].observations.length);
-		expect(out.note).toContain('open_nodes');
+		const hub = out.entities[0];
+		expect(hub.observations).toHaveLength(3);
+		expect(hub.observations[0].content).toContain('the needle');
+		expect(hub.observationCount).toBe(401);
+		expect(hub.unshownHints).toHaveLength(10);
+		expect(hub.unshownCounts).toEqual({ unclassified: 388 });
 	});
 
-	it('(h) returns a search of normal size exactly as the store built it', async () => {
+	it('(h) returns an entity with few observations exactly as the store built it', async () => {
 		await store.createEntities([{ name: 'tiny', entityType: 'note', observations: ['only row'] }]);
 		const expected = await store.searchNodes('tiny', undefined, { limit: 5 });
 		expect(await searchNodes({ query: 'tiny', limit: 5 })).toEqual(expected);
 	});
 
-	it('(h) declares the trimming fields, which the advertised schema would otherwise forbid', async () => {
+	it('(h) uses a stored summary as the hint, and leaves open_nodes unchanged', async () => {
+		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['needle 1', 'needle 2', 'needle 3', 'other text'] }]);
+		await store.setObservationMetadata([{ entityName: 'e', content: 'other text', summary: 'short form' }]);
+		const out = await searchNodes({ query: 'needle', limit: 5 });
+		expect(out.entities[0].unshownHints).toEqual([expect.stringMatching(/^\d{4}-\d\d-\d\d \[unclassified\] short form$/)]);
+		const opened = await client.callTool({ name: 'open_nodes', arguments: { names: ['e'] } });
+		const all = (opened.structuredContent as { entities: { observations: object[] }[] }).entities[0].observations;
+		expect(all).toHaveLength(4);
+		for (const o of all) expect(o).not.toHaveProperty('summary');
+	});
+
+	it('(h) declares the added fields, which the advertised schema would otherwise forbid', async () => {
 		const tool = (await client.listTools()).tools.find((t) => t.name === 'search_nodes');
 		const schema = tool!.outputSchema as unknown as {
 			additionalProperties?: boolean;
 			properties: Record<string, { items?: { properties: Record<string, unknown> } }>;
 		};
 		expect(schema.additionalProperties).toBe(false);
-		expect(Object.keys(schema.properties)).toEqual(expect.arrayContaining(['note', 'relationsOmitted']));
-		expect(schema.properties.entities.items!.properties).toHaveProperty('observationsOmitted');
+		expect(schema.properties).toHaveProperty('relationsOmitted');
+		expect(Object.keys(schema.properties.entities.items!.properties))
+			.toEqual(expect.arrayContaining(['observationCount', 'unshownHints', 'unshownCounts']));
 	});
 });

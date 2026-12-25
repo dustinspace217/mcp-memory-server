@@ -3034,9 +3034,11 @@ export class SqliteStore implements GraphStore {
    * @param entityRows - Array of { id, name, entityType, project, updated_at, created_at } —
    *                     id is REQUIRED so we can group observations unambiguously
    * @param asOf - Optional ISO 8601 UTC timestamp for point-in-time observation filtering
+   * @param withSummary - Attach `summary` to observations that have one. Off by default because
+   *                      open_nodes and read_graph return these objects and declare no such field
    * @returns Entity array with observations attached, in the same order as the input rows
    */
-  private buildEntities(entityRows: { id: number; name: string; entityType: string; project: string | null; updated_at: string; created_at: string }[], asOf?: string): Entity[] {
+  private buildEntities(entityRows: { id: number; name: string; entityType: string; project: string | null; updated_at: string; created_at: string }[], asOf?: string, withSummary = false): Entity[] {
     if (entityRows.length === 0) return [];
 
     const ids = entityRows.map(e => e.id);
@@ -3053,12 +3055,12 @@ export class SqliteStore implements GraphStore {
       const obsRows = this.db.prepare(`
         SELECT o.entity_id AS entityId, o.content, o.created_at AS createdAt,
                o.importance, o.context_layer, o.memory_type, o.source_instance,
-               o.valid_from, o.valid_until, o.source_ref
+               o.valid_from, o.valid_until, o.source_ref, o.summary
         FROM observations o
         WHERE o.entity_id IN (${placeholders}) AND ${obsFilter.clause}
       `).all(...chunk, ...obsFilter.params) as { entityId: number; content: string; createdAt: string;
         importance: number; context_layer: string | null; memory_type: string | null; source_instance: string;
-        valid_from: string; valid_until: string; source_ref: string }[];
+        valid_from: string; valid_until: string; source_ref: string; summary: string | null }[];
 
       for (const o of obsRows) {
         if (!obsMap.has(o.entityId)) obsMap.set(o.entityId, []);
@@ -3075,6 +3077,7 @@ export class SqliteStore implements GraphStore {
           ...(o.valid_until ? { validUntil: o.valid_until } : {}),
           // Provenance (v18): same absent-when-'' convention as valid time.
           ...(o.source_ref ? { sourceRef: o.source_ref } : {}),
+          ...(withSummary && o.summary !== null ? { summary: o.summary } : {}),
         });
       }
     }
@@ -3546,12 +3549,12 @@ export class SqliteStore implements GraphStore {
       : pageRows.length;
 
     // Build full Entity objects with observations (asOf controls temporal filtering)
-    const entities = this.buildEntities(pageRows, asOf);
+    const entities = this.buildEntities(pageRows, asOf, semanticHits !== undefined);
 
     // --- Vector search: find additional entities LIKE missed ---
     // If the embedding model is ready, run a KNN search for semantically
     // similar observations. Merge results with LIKE results by entity ID.
-    // Vector results appear as supplementary matches appended to the page.
+    // Vector results fill whatever part of the page LIKE left free.
     if (this.vecTableExists && this.embeddingPipeline.state.status === 'ready') {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
@@ -3576,7 +3579,7 @@ export class SqliteStore implements GraphStore {
             // filtering for active observations + project scope
             const obsIds = knnRows.map(r => parseInt(r.observation_id, 10));
             if (semanticHits) this.collectSemanticHits(obsIds, semanticHits);
-            const vecEntityIds = new Set<number>();
+            const obsToEntity = new Map<number, number>();
 
             // Temporal filters for the KNN result hydration. With asOf undefined,
             // both filters reduce to `superseded_at = ''` (current state). With
@@ -3591,7 +3594,7 @@ export class SqliteStore implements GraphStore {
               const placeholders = chunk.map(() => '?').join(',');
               // Param order matches textual SQL order: chunk IN clause → obsFilter → entFilter → optional project.
               let vecSql = `
-                SELECT DISTINCT e.id FROM observations o
+                SELECT o.id AS obsId, e.id AS entId FROM observations o
                 JOIN entities e ON o.entity_id = e.id
                 WHERE o.id IN (${placeholders})
                   AND ${knnObsFilter.clause}
@@ -3613,8 +3616,15 @@ export class SqliteStore implements GraphStore {
                 vecSql += ' AND (e.project = ? OR e.project IS NULL)';
                 vecParams.push(normalizedProject);
               }
-              const rows = this.db.prepare(vecSql).all(...vecParams) as { id: number }[];
-              for (const r of rows) vecEntityIds.add(r.id);
+              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number }[];
+              for (const r of rows) obsToEntity.set(r.obsId, r.entId);
+            }
+            // obsIds is closest-first and a Set keeps insertion order, so the
+            // entities end up ordered by their closest observation.
+            const vecEntityIds = new Set<number>();
+            for (const id of obsIds) {
+              const entId = obsToEntity.get(id);
+              if (entId !== undefined) vecEntityIds.add(entId);
             }
 
             // Filter out entities that LIKE already matches (on ANY page, not just current).
@@ -3626,7 +3636,11 @@ export class SqliteStore implements GraphStore {
                     .map(r => r.id)
                 )
               : new Set(pageRows.map(r => r.id));
-            const newIds = [...vecEntityIds].filter(id => !allLikeIds.has(id));
+            // Semantic matches count toward the limit: they take only the places the
+            // text matches left free, closest first. Added on top, as before
+            // 2026-12-24, they let a limit of 5 return as many as 17 entities.
+            const room = limit === undefined ? Infinity : limit - pageRows.length;
+            const newIds = [...vecEntityIds].filter(id => !allLikeIds.has(id)).slice(0, room);
 
             if (newIds.length > 0) {
               // Fetch and build the vector-only entities. Temporal filter is
@@ -3640,7 +3654,7 @@ export class SqliteStore implements GraphStore {
                 FROM entities WHERE id IN (${ph}) AND ${hydrateFilter.clause}
                 ORDER BY updated_at DESC, id DESC
               `).all(...newIds, ...hydrateFilter.params) as { name: string; entityType: string; project: string | null; updated_at: string; created_at: string; id: number }[];
-              const vecEntities = this.buildEntities(newRows, asOf);
+              const vecEntities = this.buildEntities(newRows, asOf, semanticHits !== undefined);
               entities.push(...vecEntities);
             }
           }
@@ -3954,7 +3968,7 @@ export class SqliteStore implements GraphStore {
       const row = rowById.get(id);
       return row ? [row] : [];
     });
-    const entities = this.buildEntities(orderedRows, undefined);
+    const entities = this.buildEntities(orderedRows, undefined, semanticHits !== undefined);
 
     // Touch last_accessed_at — targeted search expresses intent, same as the
     // recency path. (Relevance mode never has asOf; the guard rejected it.)

@@ -378,6 +378,25 @@ describe('Vector search integration', () => {
     }
   });
 
+  it('recency search counts semantic matches toward the limit, closest first', async () => {
+    // Before, they were added on top: limit 5 returned as many as 17 entities.
+    await store.createEntities([
+      { name: 'cap-violin', entityType: 'note', observations: ['Tuning a violin with a new set of strings'] },
+      { name: 'cap-cello', entityType: 'note', observations: ['A cello bow needs rosin before a concert'] },
+      { name: 'cap-tax', entityType: 'note', observations: ['Quarterly tax filing deadline for small companies'] },
+    ]);
+    await new Promise(r => setTimeout(r, 500)); // embeddings are written after the call returns
+    // No text contains this phrase, so every result comes from the vector search.
+    const wide = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 40 });
+    expect(wide.entities.length).toBeGreaterThan(1); // positive control: there was something to cut
+    const one = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 1 });
+    expect(one.entities.map(e => e.name)).toEqual(['cap-violin']);
+
+    // A text match fills the page first, so no semantic match is added.
+    const text = await store.searchNodes('Quarterly tax', undefined, { limit: 1 });
+    expect(text.entities.map(e => e.name)).toEqual(['cap-tax']);
+  });
+
   it('find_precedents rerank: fusion runs, floor still gates, graph-favored order holds', async () => {
     // Scope note: PPR's rank CONTRIBUTION is pinned at unit level (exact power-
     // iteration values in pagerank.test.ts; fusion weights in rank-fusion tests).
