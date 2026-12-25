@@ -20,7 +20,7 @@
 # CLAUDE_HOME / WORKSPACE_BASE / AUDIT_STATE_DIR like install.sh does.
 # Returns (exit code): 0 = every file in sync, or SKIP (nothing deployed on
 # this machine to compare); 1 = at least one file differs or is missing (only a
-# warning, and 0, when just skills are deployed, no hooks); 2 = the check
+# warning, and 0, when none of the repo's hooks are deployed here); 2 = the check
 # could not run (bad argument, unreadable commit, a path paths.sh refuses, a
 # symlink with nothing in the repo to compare, a file that cannot be read, or
 # zero hook files found, which would otherwise read as a vacuous "all in sync").
@@ -146,6 +146,7 @@ substitute_paths - </dev/null >/dev/null || exit 2
 real_root="$(realpath "$root")" || exit 2
 checked=0
 hooks_found=0
+hooks_deployed=0
 drifted=0
 # Bounded by the number of files in the two folders (small, fixed directories).
 # The globs are install.sh's: files directly under hooks/, and files directly
@@ -172,6 +173,7 @@ for src in "$src_dir"/hooks/* "$src_dir"/skills/*/*; do
 		exit 2
 	fi
 	checked=$((checked + 1))
+	[[ "$name" == hooks/* && -f "$target" ]] && hooks_deployed=$((hooks_deployed + 1))
 	if [[ ! -f "$target" ]]; then
 		echo "MISSING  $name (in the repo, not deployed at $target)"
 		drifted=$((drifted + 1))
@@ -195,10 +197,12 @@ if [[ $checked -eq 0 ]]; then
 	echo "SKIP: none of this repo's hooks or skills are deployed on this machine."
 	exit 0
 fi
-# Without deployed hooks this machine may not use the harness at all, and a skill
-# with the same name may be somebody else's, so do not block a push over it (FX-8).
-if [[ $drifted -gt 0 && ! -d "$CLAUDE_HOME/hooks" ]]; then
-	echo "WARN: $drifted of $checked skill files differ${ref:+ (at $ref)}. No hooks are deployed here, so these may be unrelated skills with the same names; not counted as a difference."
+# With none of this repo's hooks deployed, this machine may not use the harness at
+# all: its hooks folder may hold other hooks (HT-4), and a skill with the same name
+# may be somebody else's (FX-8). So do not block a push over it. A deployment whose
+# hooks were all deleted looks the same, hence a WARN and not a SKIP.
+if [[ $drifted -gt 0 && $hooks_deployed -eq 0 ]]; then
+	echo "WARN: $drifted of $checked hook and skill files differ or are missing${ref:+ (at $ref)}. None of this repo's hooks are deployed here, so this machine may not use them; not counted as a difference. If it should, run harness/install.sh."
 	exit 0
 fi
 if [[ $drifted -gt 0 ]]; then

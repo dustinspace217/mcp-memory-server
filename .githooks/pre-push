@@ -39,35 +39,51 @@ zero="0000000000000000000000000000000000000000"
 remote_name="${1:-}"
 repo_root="$(git rev-parse --show-toplevel)" || exit 1
 check="$repo_root/harness/check-sync.sh"
-if [[ ! -x "$check" ]]; then
-	echo "pre-push: blocked. $check is missing or not executable, so the drift check could not run."
-	exit 1
-fi
 
 status=0
 leak_code=42   # gitleaks exits with this on a finding; any other non-zero is a failed scan (so can 0 be, see below)
 # Bounded by the refs in this push (git sends one line per ref).
-while read -r local_ref local_sha remote_ref remote_sha; do
-	[[ -n "${local_sha:-}" ]] || continue
+while IFS= read -r line; do
+	[[ -n "$line" ]] || continue
+	# Taken from the right-hand end: git passes the local ref as it was typed, so
+	# only that field can hold spaces, as in 'HEAD@{1 day ago}' (HT-3).
+	remote_sha="${line##* }"; line="${line% *}"
+	remote_ref="${line##* }"; line="${line% *}"
+	local_sha="${line##* }"
+	local_ref="${line% *}"
 	[[ "$local_sha" == "$zero" ]] && continue   # deleting a remote branch: nothing to check
 
 	# The drift check covers branches only: the goal is that the published hooks
 	# match, and a tag on an older release or an orphan ref would be blocked for
 	# no reason (QA 2026-12-09 FX-3). It checks the branch's tip commit.
 	if [[ "$remote_ref" == refs/heads/* ]]; then
-		"$check" --ref "$local_sha" </dev/null
-		code=$?
-		if [[ $code -eq 1 ]]; then
-			echo "pre-push: blocked. The tip of $local_ref ($local_sha) has harness files that differ from the deployed copies above."
-			echo "Compare each pair, copy the newer over the older, commit, then push again."
+		# Tested here, not before the loop: a tag or a deletion needs no drift check,
+		# so a checkout older than the script must not block it (HT-5).
+		if [[ ! -x "$check" ]]; then
+			echo "pre-push: blocked. $check is missing or not executable, so the drift check could not run."
 			status=1
-		elif [[ $code -ne 0 ]]; then
-			echo "pre-push: blocked. The drift check could not run for $local_ref (exit $code)."
-			status=1
+		else
+			"$check" --ref "$local_sha" </dev/null
+			code=$?
+			if [[ $code -eq 1 ]]; then
+				echo "pre-push: blocked. The tip of $local_ref ($local_sha) has harness files that differ from the deployed copies above."
+				echo "Compare each pair, copy the newer over the older, commit, then push again."
+				status=1
+			elif [[ $code -ne 0 ]]; then
+				echo "pre-push: blocked. The drift check could not run for $local_ref (exit $code)."
+				status=1
+			fi
 		fi
 	fi
 
 	if command -v gitleaks >/dev/null 2>&1; then
+		# A tag can name a file or a folder instead of a commit. git log has nothing
+		# to list for those, so the scan would pass without reading them (HT-2).
+		if ! git cat-file -e "$local_sha^{commit}" 2>/dev/null; then
+			echo "pre-push: blocked. $local_ref does not point at a commit, so gitleaks cannot scan it."
+			status=1
+			continue
+		fi
 		# New branch, or a remote tip this clone never fetched (a force-push over
 		# someone else's work): scan only what this remote lacks (FX-2).
 		if [[ "$remote_sha" == "$zero" ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
@@ -91,7 +107,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 			# same space test as the ones nested under it.
 			while IFS= read -r other; do
 				[[ "$other" == "$remote_name" || "$other" == "$remote_name"/* ]] || continue
-				[[ "$other" == *" "* ]] && why_all="the remote name or path '$other' holds a space"
+				# The name is not printed: it can be a URL with a token in it (HT-6).
+				[[ "$other" == *" "* ]] && why_all="the name or path of a remote holds a space"
 				[[ "$other" == "$remote_name" ]] || nested+="--exclude=$other/* "
 			done <<<"$remote_name"$'\n'"$remotes"
 			if [[ -n "$why_all" ]]; then
@@ -103,11 +120,15 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 		else
 			range="$remote_sha..$local_sha"
 		fi
-		scan_out="$(gitleaks git "$repo_root" --log-opts="$range" --no-banner --redact --exit-code "$leak_code" 2>&1 </dev/null)"
+		# git log shows no diff for a merge commit unless asked, so a token typed
+		# while resolving a conflict, or a pushed stash (stored as a merge), would
+		# pass unread (HT-1). Compared with the first parent, everything the merge
+		# brought in is read, so commits merged from main are scanned again.
+		scan_out="$(gitleaks git "$repo_root" --log-opts="$range --diff-merges=first-parent" --no-banner --redact --exit-code "$leak_code" 2>&1 </dev/null)"
 		scan_code=$?
 		if [[ $scan_code -eq $leak_code ]]; then
 			echo "$scan_out"
-			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($range); findings above are redacted."
+			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($local_sha); findings above are redacted."
 			status=1
 		elif [[ $scan_code -ne 0 || "$scan_out" == *"stderr is not empty"* ]]; then
 			# The text is gitleaks' own (8.30.1): it gives up when the git log it runs

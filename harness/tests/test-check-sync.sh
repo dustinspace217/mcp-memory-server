@@ -28,7 +28,9 @@
 #             (export-ignore, no hooks, symlinks: AT-1 to AT-3); hooks or skills
 #             deployed without the other (XFA-4); the secret scan's commit range
 #             with several remotes (FY-1, FY-2), an unlistable one (XFA-5) or a
-#             space in a name (XFN-5); a git failure that gitleaks hides.
+#             space in a name (XFN-5); a git failure that gitleaks hides; a token
+#             added in a merge, tags on non-commits, refs with spaces, and the
+#             other cases of the last review (HT-1 to HT-7).
 #   pre-push  the hook itself, fed the stdin git would send (TA-4): a synced
 #             commit passes, a drifted commit is blocked, a branch deletion is
 #             skipped.
@@ -376,7 +378,7 @@ mkdir -p "$S/harness/skills/demo" "$TMP/no-hooks-home/skills/demo"
 echo "skill" > "$S/harness/skills/demo/SKILL.md"
 echo "edited" > "$TMP/no-hooks-home/skills/demo/SKILL.md"
 expect "scratch: without deployed hooks, an edited skill is listed" 0 "^DIFFERS  skills/demo/SKILL.md" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
-expect "scratch: without deployed hooks, an edited skill warns and does not block" 0 "^WARN: 1 of 1 skill files" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
+expect "scratch: without deployed hooks, an edited skill warns and does not block" 0 "^WARN: 1 of 1 hook and skill files" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
 rm "$TMP/no-hooks-home/skills/demo/SKILL.md" && rmdir "$TMP/no-hooks-home/skills/demo"
 expect "scratch: only other skills deployed -> SKIP, exit 0" 0 "^SKIP: none of" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
 rm "$S/harness/skills/demo/SKILL.md"
@@ -441,6 +443,8 @@ expect "scratch: with a remote named 'origin/my copy', the hook says why" 0 "WAR
 if command -v gitleaks >/dev/null 2>&1; then
 	expect "scratch: real gitleaks finds the token despite 'origin/my copy'" 1 "possible secret in refs/heads/new" -- spush ""
 	expect "scratch: real gitleaks finds the token in a push to a path with a space" 1 "possible secret in refs/heads/new" -- spush "" "$TMP/my repo"
+else
+	echo "SKIP  scratch: gitleaks is not installed, so the two real scans with a space were not run"
 fi
 g config --remove-section "remote.origin/my copy"
 in_range "scratch: a push to a path with a space is scanned" yes "$TMP/my repo"
@@ -465,9 +469,93 @@ exec "$(command -v git)" "\$@"
 STUB
 	chmod +x "$TMP/badgit/git"
 	expect "scratch: a git failure inside gitleaks blocks as could-not-run" 1 "secret scan could not run" -- spush "$TMP/badgit:"
+else
+	echo "SKIP  scratch: gitleaks is not installed, so the git failure inside it was not tried"
 fi
 g update-ref refs/remotes/origin/main "$tip"
 in_range "scratch: a commit origin already has is not scanned again" no
+
+# From here on origin has the token commit, so each case below scans only what it adds.
+# A clean push must pass the real scanner: every real case above expects a block (HT-7).
+g checkout -q -b side && echo "side" > "$S/lib/both.txt" && g add -A && g commit -q -m "side"
+g checkout -q main && echo "main" > "$S/lib/both.txt" && g add -A && g commit -q -m "main"
+clean="$(g rev-parse HEAD)"
+clean_line="refs/heads/clean $clean refs/heads/clean $zero"
+# A token typed in while resolving a conflict is in the merge commit only (HT-1).
+g merge -q side >/dev/null 2>&1
+printf 'token = "%s%s"\n' "ghp_" "$(printf 'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2')" > "$S/lib/both.txt"
+g add -A && g commit -q -m "merge side"
+merge_line="refs/heads/merged $(g rev-parse HEAD) refs/heads/merged $zero"
+if [[ "$(g rev-list --count --merges "$clean..HEAD")" != 1 ]]; then
+	bad "control: the token commit is not a merge commit"
+fi
+if command -v gitleaks >/dev/null 2>&1; then
+	push_line="$clean_line"
+	expect "scratch: real gitleaks lets a clean new branch through" 0 "^SYNC" -- spush ""
+	push_line="$merge_line"
+	expect "scratch: real gitleaks finds a token added in a merge commit" 1 "possible secret in refs/heads/merged" -- spush ""
+	# A clean ref after a blocked one must not undo the block (HT-7).
+	push_line="$merge_line"$'\n'"$clean_line"
+	expect "scratch: a blocked ref stays blocked when a clean one follows" 1 "possible secret in refs/heads/merged" -- spush ""
+else
+	echo "SKIP  scratch: gitleaks is not installed, so the clean, merge and two-ref scans were not run"
+fi
+
+# Without gitleaks the push is allowed, with a warning (HT-7). PATH holds links to
+# just the programs the two scripts call, so gitleaks is absent wherever it lives.
+mkdir -p "$TMP/no-gitleaks"
+for tool in bash env git mktemp rm realpath dirname readlink cmp sed cat; do
+	ln -s "$(command -v "$tool")" "$TMP/no-gitleaks/$tool"
+done
+push_line="$clean_line"
+without_gitleaks() { (cd "$S" && PATH="$TMP/no-gitleaks" "$S/.githooks/pre-push" origin url <<<"$push_line"); }
+expect "scratch: without gitleaks the push is allowed with a warning" 0 "WARNING: gitleaks is not installed" -- without_gitleaks
+
+# A tag that names a file or folder holds no commit for git log to list (HT-2).
+for object in "$(g rev-parse HEAD:lib/both.txt)" "$(g rev-parse HEAD:lib)"; do
+	push_line="refs/tags/cfg $object refs/tags/cfg $zero"
+	expect "scratch: a tag on a $(g cat-file -t "$object") blocks as not scannable" 1 "refs/tags/cfg does not point at a commit" -- spush "$TMP/bin:"
+done
+g tag -a -m "a release" v1 "$clean"
+push_line="refs/tags/v1 $(g rev-parse v1) refs/tags/v1 $zero"
+expect "scratch: an annotated tag on a commit is allowed" 0 "" -- spush "$TMP/bin:"
+
+# git passes the local ref as typed, so it can hold spaces (HT-3).
+push_line="HEAD@{1 day ago} $clean refs/heads/new $zero"
+: > "$STUB_LOG"
+expect "scratch: a source ref with spaces is still drift-checked" 0 "^SYNC: .*at $clean" -- spush "$TMP/bin:"
+if grep -q -- "--log-opts=$clean --not .*--remotes=origin " "$STUB_LOG"; then
+	ok "scratch: a source ref with spaces is scanned at its own commit"
+else
+	bad "scratch: a source ref with spaces gives the wrong range: $(cat "$STUB_LOG")"
+fi
+
+# A checkout older than check-sync.sh blocks only the pushes that need it (HT-5).
+mv "$SC" "$TMP/check-sync.moved"
+push_line="(delete) $zero refs/heads/old $clean"
+expect "scratch: a deletion needs no check-sync.sh" 0 "" -- spush "$TMP/bin:"
+push_line="refs/tags/v1 $clean refs/tags/v1 $zero"
+expect "scratch: a tag needs no check-sync.sh" 0 "" -- spush "$TMP/bin:"
+push_line="$clean_line"
+expect "scratch: a branch without check-sync.sh is blocked" 1 "is missing or not executable" -- spush "$TMP/bin:"
+mv "$TMP/check-sync.moved" "$SC"
+
+# A push straight to a URL has the URL as its remote name, and it can hold a
+# token. No message may print it (HT-6). The second one also holds a space.
+for url in "https://someone:made-up-word@example.invalid/r" "https://someone:made-up-word@example.invalid/my r"; do
+	out="$(STUB_EXIT=42 spush "$TMP/bin:" "$url" 2>&1)"; code=$?
+	if [[ $code -eq 1 && "$out" == *"possible secret"* && "$out" != *made-up-word* ]]; then
+		ok "scratch: a blocked push does not print the remote's URL (${url##*/})"
+	else
+		bad "scratch: a blocked push prints the remote's URL, or did not block (exit $code; output: $out)"
+	fi
+done
+
+# A machine with its own hooks folder and none of this repo's hooks (HT-4).
+mkdir -p "$TMP/other-home/hooks" && echo "mine" > "$TMP/other-home/hooks/unrelated.sh"
+expect "scratch: a hooks folder with only other hooks warns and does not block" 0 "^WARN: 2 of 2 hook and skill files" -- env CLAUDE_HOME="$TMP/other-home" "$SC"
+echo "plain" > "$TMP/other-home/hooks/plain.sh"
+expect "scratch: one of this repo's hooks deployed, the other missing -> exit 1" 1 "^MISSING  hooks/link.sh" -- env CLAUDE_HOME="$TMP/other-home" "$SC"
 
 echo
 echo "RESULT: $pass passed, $fail failed"
