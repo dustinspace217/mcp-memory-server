@@ -276,6 +276,37 @@ def test_format_plan_render():
     conn.close()
 
 
+def test_format_plan_cap():
+    print("_format_plan caps the days per run and deferred days return:")
+    cap, extra = ea.MAX_PLAN_DAYS, 3
+    # cap + 3 queued days: build_synthetic_db always queues two (GIST_A, 100), the rest are
+    # era days from age 101 up.
+    more = [(_day(101 + i), f"backlog day {i}") for i in range(cap + extra - 2)]
+    conn = build_synthetic_db(extra_narr=more)
+    work, orphans, malformed = ea.plan_work(conn, now=NOW)
+    check("control: the queue is 3 days over the cap", len(work) == cap + extra)
+    txt = ea._format_plan(work, orphans, malformed)
+    listed = [ln.split()[1] for ln in txt.splitlines() if ln.startswith("===== ")]
+    check("lists exactly the cap, in plan order", listed == [w["day"] for w in work[:cap]])
+    check("header says how many were deferred", f"# {extra} deferred:" in txt)
+
+    # Do what the agent does with that plan: write an entry for every listed day. (The old
+    # entry of a recompressed day stays; read_stored takes the newest one per day.)
+    tier = {w["day"]: w["tier"] for w in work}
+    conn.executemany("INSERT INTO observations (entity_id, content, created_at) VALUES (2, ?, ?)",
+                     [(ea.build_stored_content(d, tier[d], "written"), "2026-06-18T01:00:00.000Z")
+                      for d in listed])
+    again, orphans, malformed = ea.plan_work(conn, now=NOW)
+    check("the next plan holds exactly the deferred days",
+          [w["day"] for w in again] == [w["day"] for w in work[cap:]])
+    check("a plan within the cap mentions no deferral",
+          "deferred" not in ea._format_plan(again, orphans, malformed))
+    # A queue of exactly the cap defers nothing (the boundary).
+    check("a queue of exactly the cap defers nothing",
+          "deferred" not in ea._format_plan(work[:cap], [], 0))
+    conn.close()
+
+
 # ── Part 2 — episodic_decay date edges ──────────────────────────────────────────
 
 def test_decay_date_edges():
@@ -539,7 +570,7 @@ if __name__ == "__main__":
     for t in (test_format_roundtrip, test_read_stored_malformed, test_plan_work,
               test_plan_work_era_create, test_plan_work_zombie_fresh, test_load_view,
               test_load_view_to_render_horizon, test_plan_work_late_narrative_on_stored_day,
-              test_format_plan_render, test_decay_date_edges,
+              test_format_plan_render, test_format_plan_cap, test_decay_date_edges,
               test_load_skips_non_narrative_types, test_plan_chunks_basic,
               test_plan_chunks_oversized_truncation, test_render_blocks_flags,
               test_hook_overflow_warning, test_hook_empty_view, test_hook_import_unavailable,

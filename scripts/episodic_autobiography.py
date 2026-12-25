@@ -48,6 +48,13 @@ DB_PATH = Path.home() / ".claude" / "memory.db"
 # the plan's storage recommendation: simpler to load and supersede-in-place.
 STORE_ENTITY = "episodic-autobiography"
 
+# The most days one printed plan lists (issue #106). 75 is the largest queue a weekly run
+# is known to have finished: on 2026-12-07 it wrote all 75 queued days (about 583,000
+# characters of narratives, counted 2026-12-24), and the whole run took 34 minutes of its
+# 2-hour budget. The other runs since October wrote 8 to 14 days, so the cap only acts on
+# a backlog. Raise it only on the evidence of a run that finished more.
+MAX_PLAN_DAYS = 75
+
 # Parse a stored obs's leading "[YYYY-MM-DD · tier]" key. Tolerant of the separator
 # (·, |, space, etc.) so the key survives hand-edits: match the date, then the first
 # fresh|gist|era word before the closing ']'.
@@ -225,12 +232,21 @@ def _format_plan(work, orphans, malformed=0):
     written to a file by run-consolidation.sh; the agent `cat`s it). Includes each day's
     ORIGINAL narratives so the agent compresses from source, never a re-gist. A nonzero
     `malformed` count is surfaced loudly so a corrupted stored key gets hand-fixed instead
-    of silently spawning a duplicate (QA)."""
+    of silently spawning a duplicate (QA).
+
+    Lists at most MAX_PLAN_DAYS days, in plan_work's order (newest first), and says in the
+    header how many it deferred. Nothing records a deferral: a deferred day has no new
+    stored entry, so plan_work returns it again next week."""
+    deferred = len(work) - MAX_PLAN_DAYS
     lines = [f"# EPISODIC AUTOBIOGRAPHY — compression work plan",
              f"# FRESH<{FRESH_DAYS}d (loaded verbatim, not stored) · "
              f"GIST {FRESH_DAYS}-{ERA_DAYS}d (paragraph) · ERA>={ERA_DAYS}d (one line)",
              f"# {len(work)} day(s) need prose; {len(orphans)} orphan(s); "
-             f"{malformed} malformed key(s).", ""]
+             f"{malformed} malformed key(s)."]
+    if deferred > 0:
+        lines.append(f"# {deferred} deferred: only the first {MAX_PLAN_DAYS} days are listed below; "
+                     f"the rest return in the next plan. Report this count as days left.")
+    lines.append("")
     if malformed:
         lines.append(f"MALFORMED: {malformed} active obs on `{STORE_ENTITY}` have an unparseable "
                      f"`[date · tier]` key — hand-inspect and fix or prune them (an unreadable key "
@@ -240,7 +256,7 @@ def _format_plan(work, orphans, malformed=0):
         lines.append(f"ORPHANS (stored but no longer in the rollup — consider pruning): "
                      f"{', '.join(sorted(orphans))}")
         lines.append("")
-    for it in work:
+    for it in work[:MAX_PLAN_DAYS]:
         lines.append(f"===== {it['day']}  {it['action'].upper()} → {it['tier'].upper()}  "
                      f"(age {it['age_days']}d, {it['sessions']} session(s)) =====")
         if it["action"] == "recompress":
