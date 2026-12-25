@@ -510,6 +510,16 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		expect(text.length).toBeGreaterThan(30_000); // positive control: the answer really was full
 	});
 
+	it('(h) returns twelve entities when no limit is given, and a cursor to the rest', async () => {
+		await store.createEntities(Array.from({ length: 15 }, (_, i) => ({ name: `e${i}`, entityType: 'note', observations: ['needle'] })));
+		const first = await searchNodes({ query: 'needle' });
+		expect(first.entities).toHaveLength(12);
+		expect(first.totalCount).toBe(15);
+		const rest = await searchNodes({ query: 'needle', cursor: first.nextCursor });
+		expect(rest.entities).toHaveLength(3);
+		expect(rest.nextCursor).toBeNull();
+	});
+
 	it('(h) ranks rows of the requested type first', async () => {
 		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['needle 1', 'needle 2', 'needle 3', 'a needle rule'] }]);
 		await store.setObservationMetadata([{ entityName: 'e', content: 'a needle rule', memoryType: 'procedure' }]);

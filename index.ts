@@ -580,7 +580,9 @@ server.registerTool(
       query: z.string().min(1).max(5000).describe("The search query to match against entity names, types, and observation content"),
       projectId: ProjectIdSchema,
       cursor: z.string().max(10000).optional().describe("Opaque cursor from a previous response for fetching the next page. Omit for first page. Not compatible with orderBy:'relevance'."),
-      limit: z.number().int().min(1).max(100).optional().default(40).describe("Max entities per page (default 40, max 100)"),
+      // 12, not 40 as in read_graph: at 40 the size budget is spread so thin that most
+      // entities show no observation in full.
+      limit: z.number().int().min(1).max(100).optional().default(12).describe("Max entities per page (default 12, max 100). A higher limit finds more entities but shows less of each."),
       asOf: z.string().datetime({ offset: false }).optional().describe("ISO 8601 UTC timestamp (Z suffix only — no offsets). Returns graph state as it was at this moment. Omit for current state. When paginating, you MUST re-pass the same asOf on every page request — the cursor fingerprint encodes the temporal context, and a mismatched (or missing) asOf on a follow-up page will be rejected with InvalidCursorError. Not compatible with orderBy:'relevance'."),
       memoryType: z.string().min(1).max(50).optional().describe("Return only entities where an observation of this memory_type (e.g., 'decision', 'procedure', 'preference') matches the query, or whose name or type matches it and that have such an observation. Omit to search all types."),
       orderBy: z.enum(['recency', 'relevance']).optional().describe("'recency' (default): updated_at DESC with cursor pagination — the historical behavior. 'relevance': fused ranking (substring + BM25 + vector), returns the top `limit` results with nextCursor always null; rejects cursor and asOf."),
