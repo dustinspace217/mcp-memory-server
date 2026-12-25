@@ -49,9 +49,10 @@ import unittest        # stdlib test framework — no pytest install needed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Path to the hook script under test. Hardcoded because this test is
-# colocated with the script and intended to be run from anywhere.
-HOOK_PATH = Path("/home/dustin/.claude/hooks/check-memory-freshness.py")
+# Path to the hook script under test: the copy next to this file. The repo's
+# test therefore checks the repo's hook and the deployed test the deployed one;
+# a fixed path made a fresh clone test a file it does not have (TA-6).
+HOOK_PATH = Path(__file__).resolve().parent / "check-memory-freshness.py"
 
 
 def import_hook():
@@ -188,6 +189,14 @@ def open_test_db_readonly(db_path):
 
 
 # ─── tests ─────────────────────────────────────────────────────────────────
+
+
+class TestHookUnderTest(unittest.TestCase):
+	"""The suite must test the hook beside it, not another machine's copy."""
+
+	def test_hook_is_the_file_next_to_this_test(self):
+		"""Fails from a clone if HOOK_PATH names a deployed copy again (TA-6)."""
+		self.assertEqual(HOOK_PATH.parent, Path(__file__).resolve().parent)
 
 
 class TestEnvelopeContract(unittest.TestCase):

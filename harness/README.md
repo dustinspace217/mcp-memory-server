@@ -39,7 +39,7 @@ harness/
 ├── README.md                  # this file
 ├── install.sh                 # idempotent installer
 ├── paths.sh                   # path mapping shared by install.sh and check-sync.sh
-├── check-sync.sh              # reports hooks whose deployed copy differs (see Updating)
+├── check-sync.sh              # reports hooks and skills whose deployed copy differs (see Updating)
 ├── hooks/                     # 16 files — wire the server into Claude Code's lifecycle
 │   ├── load-l0-context.py            # SessionStart × 3 chunks
 │   ├── load-continuity-thread.py     # SessionStart per-project continuity thread
@@ -153,17 +153,12 @@ If a hook is updated on the source machine, find what changed with:
 
 ```bash
 cd /path/to/mcp-memory-server
-harness/check-sync.sh     # lists every hook whose deployed copy differs (exit 1), or SYNC (exit 0)
+harness/check-sync.sh     # lists every hook or skill file whose deployed copy differs (exit 1), or SYNC (exit 0)
 ```
 
-`check-sync.sh` applies the same path rewrite `install.sh` uses (`harness/paths.sh`), then compares byte for byte, so it works on any machine. `check-sync.sh --ref <commit>` checks a commit instead of the working tree. For each file it lists, compare the two copies before copying either way (`~/.claude/hooks/<name>` is the deployed one), copy the newer over the older, re-run until it prints SYNC, and commit. Copy a deployed file into the repo only on the source machine: anywhere else the deployed copy carries that machine's paths, which would then be published. Skills are not covered by the check; re-copy them by hand:
+`check-sync.sh` applies the same path rewrite `install.sh` uses (`harness/paths.sh`), then compares byte for byte, so it works on any machine. `check-sync.sh --ref <commit>` checks a commit instead of the working tree. For each file it lists, compare the two copies before copying either way (`~/.claude/hooks/<name>` is the deployed one), copy the newer over the older, re-run until it prints SYNC, and commit. Copy a deployed file into the repo only on the source machine: anywhere else the deployed copy carries that machine's paths, which would then be published. A skill that is not deployed at all is a warning, not a difference.
 
-```bash
-cp ~/.claude/skills/audit-memory/SKILL.md harness/skills/audit-memory/
-cp ~/.claude/skills/checkpoint/SKILL.md harness/skills/checkpoint/
-```
-
-On the source machine, install the push check by copying it into the clone's own hooks folder: `cp .githooks/pre-push .git/hooks/pre-push`. Every `git push` then checks each pushed commit (not the working tree) and refuses while its hooks differ from the deployed copies, and scans the pushed commits with gitleaks when it is installed (`git push --no-verify` overrides once). Do not use `git config core.hooksPath .githooks` instead: then any branch you check out, such as a contributor's pull request, supplies its own hooks and runs them on your machine. A copied hook does not update itself; copy it again after `.githooks/pre-push` changes. Review other people's branches in a separate clone or worktree, not in the origin clone: the push check runs `harness/check-sync.sh` from the working tree, and the deployed episodic-autobiography hook imports `scripts/` from this clone at every session start, so a checked-out branch's code would run there. Tests: `bash harness/tests/test-check-sync.sh`.
+On the source machine, install the push check by copying it into the clone's own hooks folder: `cp --remove-destination .githooks/pre-push .git/hooks/pre-push` (without that option, `cp` writes through an existing symlink and overwrites the file it points to). Every `git push` then checks each pushed commit (not the working tree) and refuses while its hooks or skills differ from the deployed copies, and scans the pushed commits with gitleaks when it is installed (`git push --no-verify` overrides once). Do not use `git config core.hooksPath .githooks` instead: then any branch you check out, such as a contributor's pull request, supplies its own hooks and runs them on your machine. A copied hook does not update itself; copy it again after `.githooks/pre-push` changes (`check-sync.sh` warns while the installed hook is missing or differs). Review other people's branches in a separate clone or worktree, not in the origin clone: the push check runs `harness/check-sync.sh` from the working tree, and the deployed episodic-autobiography hook imports `scripts/` from this clone at every session start, so a checked-out branch's code would run there. Tests: `bash harness/tests/test-check-sync.sh`.
 
 The next person to run `install.sh` (including you on another machine) gets the update.
 

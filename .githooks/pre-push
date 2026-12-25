@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # .githooks/pre-push — before a push: (1) for each branch being pushed, block if
-# the harness hooks in its tip commit differ from the copies deployed on this
-# machine (issue #108), and (2) scan the commits being published for secrets.
+# the harness hooks or skills in its tip commit differ from the copies deployed
+# on this machine (issue #108), and (2) scan the commits being published for
+# secrets.
 #
 # Install on the origin clone by COPYING this file into the clone's local
-# hooks folder (from the repo root: cp .githooks/pre-push .git/hooks/pre-push).
+# hooks folder, from the repo root:
+#   cp --remove-destination .githooks/pre-push .git/hooks/pre-push
+# (without --remove-destination, cp writes through an existing symlink and
+# overwrites the file it points to).
 # Do not point core.hooksPath at .githooks: then any branch you check out
 # (a contributor's PR, say) would supply its own hooks and run them on your
 # machine (QA 2026-12-09 SA-1). A copied hook does not update itself; re-copy
-# after this file changes.
+# after this file changes (check-sync.sh warns while the two differ).
 # Override once, deliberately: git push --no-verify
 #
 # Receives: git passes the remote name and URL as $1/$2 ($1 scopes the secret
@@ -53,7 +57,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 		"$check" --ref "$local_sha" </dev/null
 		code=$?
 		if [[ $code -eq 1 ]]; then
-			echo "pre-push: blocked. The tip of $local_ref ($local_sha) has harness hooks that differ from the deployed copies above."
+			echo "pre-push: blocked. The tip of $local_ref ($local_sha) has harness files that differ from the deployed copies above."
 			echo "Compare each pair, copy the newer over the older, commit, then push again."
 			status=1
 		elif [[ $code -ne 0 ]]; then
@@ -68,7 +72,15 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 		if [[ "$remote_sha" == "$zero" ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
 			# Only commits THIS remote lacks (QA WC-2): with --remotes alone, a commit
 			# another remote already has would skip the scan for this one.
-			range="$local_sha --not --remotes=$remote_name"
+			# --remotes=origin means refs/remotes/origin/*, which also takes in a
+			# remote named "origin/x", so those remotes are excluded by name
+			# (FY-1). If origin itself has a branch x/y, this only scans more.
+			# Bounded by the number of remotes; their names cannot hold spaces.
+			nested=""
+			while IFS= read -r other; do
+				[[ "$other" == "$remote_name"/* ]] && nested+="--exclude=$other/* "
+			done < <(git remote)
+			range="$local_sha --not $nested--remotes=$remote_name"
 		else
 			range="$remote_sha..$local_sha"
 		fi
