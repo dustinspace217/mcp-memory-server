@@ -129,6 +129,7 @@ while IFS= read -r line; do
 		if [[ $scan_code -eq $leak_code ]]; then
 			echo "$scan_out"
 			echo "pre-push: blocked. gitleaks reports a possible secret in $local_ref ($local_sha); findings above are redacted."
+			echo "False positive? Add its fingerprint to .gitleaksignore without the commit ID (file:rule:line); with the ID, merging that line into another branch blocks again. To list fingerprints: gitleaks git -v --redact --log-opts='--all --diff-merges=first-parent'"
 			status=1
 		elif [[ $scan_code -ne 0 || "$scan_out" == *"stderr is not empty"* ]]; then
 			# The text is gitleaks' own (8.30.1): it gives up when the git log it runs

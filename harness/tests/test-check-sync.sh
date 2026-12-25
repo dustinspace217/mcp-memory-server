@@ -227,6 +227,7 @@ expect "pre-push: a drifted branch tip is blocked" 1 "^pre-push: blocked. The ti
 expect "pre-push: a branch deletion is skipped" 0 "" -- prepush "(delete) $zero refs/heads/gone $old_sha"
 expect "pre-push: a tag on an old commit is not drift-checked" 0 "" -- prepush "refs/tags/v0 $old_sha refs/tags/v0 $zero"
 expect "pre-push: a gitleaks finding blocks" 1 "possible secret" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha" 42
+expect "pre-push: the block names the fingerprint form that survives a merge" 1 "without the commit ID (file:rule:line)" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha" 42
 expect "pre-push: a failed scan blocks as could-not-run" 1 "secret scan could not run" -- prepush "refs/heads/main $head_sha refs/heads/main $old_sha" 3
 : > "$STUB_LOG"
 prepush "refs/heads/main $head_sha refs/heads/main $old_sha" >/dev/null 2>&1
