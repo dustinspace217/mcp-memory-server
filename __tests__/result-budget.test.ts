@@ -43,9 +43,41 @@ describe('rankObservations', () => {
 		const newer = obs('newer', 9);
 		const older = obs('older', 2);
 		const hits = new Map([['near', 0], ['far', 5]]);
-		const ranked = rankObservations([older, word, far, newer, near, phrase, typed], 'red fox', 'decision', hits);
-		expect(ranked.map(r => r.o)).toEqual([typed, phrase, near, far, word, newer, older]);
-		expect(ranked.map(r => r.direct)).toEqual([true, true, true, true, false, false, false]);
+		const every = obs('a fox, all red', 1);
+		const ranked = rankObservations('e', [older, word, far, newer, near, every, phrase, typed], 'red fox', 'decision', hits);
+		expect(ranked.map(r => r.o)).toEqual([typed, phrase, every, near, far, word, newer, older]);
+		expect(ranked.map(r => r.direct)).toEqual([true, true, true, true, true, false, false, false]);
+	});
+
+	it('finds every query word whatever its accents, punctuation or case', () => {
+		const row = obs('Voil\u00e0: the proven\u00e7al side-door', 1);
+		for (const query of ['voila', 'side door', 'PROVENCAL voila']) {
+			expect(rankObservations('e', [obs('newer', 9), row], query, undefined, NO_HITS)[0]).toEqual({ o: row, direct: true });
+		}
+		// A word that is missing, and a query with no words at all, match nothing.
+		for (const query of ['voila window', '--']) {
+			expect(rankObservations('e', [row], query, undefined, NO_HITS)[0].direct).toBe(false);
+		}
+	});
+
+	it('does not ask a row to repeat words that are in the name of its entity', () => {
+		const dated = obs('[2026-01-05] what happened', 1);
+		const other = obs('[2026-01-06] what happened', 2);
+		const hits = new Map([[other.content, 0]]);
+		const ranked = rankObservations('session-narratives', [other, dated], 'session-narratives 2026-01-05', undefined, hits);
+		expect(ranked[0].o).toBe(dated);
+	});
+
+	it('treats the rows of an entity found by part of its name as direct', () => {
+		const rows = [obs('plain', 1)];
+		expect(rankObservations('mcp-memory-server', rows, 'Memory Server', undefined, NO_HITS)[0].direct).toBe(true);
+		expect(rankObservations('mcp-memory-server', rows, 'memory leak', undefined, NO_HITS)[0].direct).toBe(false);
+	});
+
+	it('puts a row of unknown age after the dated ones', () => {
+		const undated = { ...obs('undated'), createdAt: 'unknown' };
+		const ranked = rankObservations('e', [undated, obs('old', 1), obs('new', 2)], 'q', undefined, NO_HITS);
+		expect(ranked.map(r => r.o.content)).toEqual(['new', 'old', 'undated']);
 	});
 });
 
@@ -80,7 +112,7 @@ describe('shapeSearchResult', () => {
 		];
 		const out = shapeSearchResult(page([entity('e', rows)]), 'needle', undefined, NO_HITS).entities[0];
 		expect(out.unshownHints).toEqual([
-			'2026-01-09 [status] the summary',
+			'2026-01-09 [status] summary: the summary',
 			`2026-01-08 [fact] first second ${'y'.repeat(87)}...`,
 		]);
 		expect(out).not.toHaveProperty('unshownCounts');
@@ -117,6 +149,51 @@ describe('shapeSearchResult', () => {
 		expect(out.entities[10].observations.map(o => o.content.slice(0, 8))).toEqual(['needle 1', 'needle 2', 'needle 3']);
 		// Positive control: the budget was tight enough to cost the others something.
 		expect(out.entities.slice(0, 10).some(e => e.observations.length < 3)).toBe(true);
+	});
+
+	it('gives the entity named in the query its text, even when others mention the name', () => {
+		const others = Array.from({ length: 20 }, (_, i) => entity(`o${i}`, [1, 2, 3, 4].map(n => obs(`about side-door ${n} ${'y'.repeat(300)}`))));
+		const own = entity('Side-Door', [1, 2, 3, 4].map(n => obs(`plain ${n} ${'x'.repeat(300)}`, n)));
+		for (const query of ['side-door', 'Side Door', 'sidedoor', 'why is the side-door stuck']) {
+			const out = shapeSearchResult(page([...others, own]), query, undefined, NO_HITS, 12_000);
+			expect(out.entities[20].observations[0]?.content.slice(0, 7), query).toBe('plain 4');
+		}
+		// Positive control: there was not room for everyone. A name inside another word is not named.
+		const out = shapeSearchResult(page([...others, own]), 'inside-doors', undefined, NO_HITS, 12_000);
+		expect(out.entities[20].observations).toHaveLength(0);
+	});
+
+	it('marks hints that are a summary or have an end date', () => {
+		const rows = [
+			obs('needle a'), obs('needle b'), obs('needle c'),
+			obs('long text', 9, 'status', 'the summary'),
+			{ ...obs('was true', 8, 'fact'), validUntil: '2026-02-03T00:00:00.000Z' },
+		];
+		const out = shapeSearchResult(page([entity('e', rows)]), 'needle', undefined, NO_HITS).entities[0];
+		expect(out.unshownHints).toEqual([
+			'2026-01-09 [status] summary: the summary',
+			'2026-01-08 [fact] (until 2026-02-03) was true',
+		]);
+	});
+
+	it('never cuts a character in half', () => {
+		const rows = [obs('needle a', 9), obs('needle b', 9), obs('needle c', 9), obs(`${'y'.repeat(99)}\u{1F600} tail`)];
+		const out = shapeSearchResult(page([entity('e', rows)]), 'needle', undefined, NO_HITS).entities[0];
+		expect(out.unshownHints).toEqual([`2026-01-01 [unclassified] ${'y'.repeat(99)}...`]);
+	});
+
+	it('counts types whose name is also a built-in property', () => {
+		const rows = [obs('a', 9), obs('b', 9), obs('c', 9), ...Array.from({ length: 12 }, (_, i) => obs(`r${i}`, 1, 'constructor'))];
+		const out = shapeSearchResult(page([entity('e', rows)]), 'q', undefined, NO_HITS).entities[0];
+		expect(JSON.parse(JSON.stringify(out.unshownCounts))).toEqual({ constructor: 2 });
+	});
+
+	it('keeps SUPERSEDES relations when it trims', () => {
+		const rel = (to: string, relationType: string) => ({ from: 'a', to, relationType, createdAt: 'c', supersededAt: '' });
+		const relations = [...Array.from({ length: 200 }, (_, i) => rel(`b${i}`, 'relates_to')), rel('old', 'SUPERSEDES')];
+		const out = shapeSearchResult(page([entity('a', [])], relations as PaginatedKnowledgeGraph['relations']), 'q', undefined, NO_HITS, 10_000);
+		expect(out.relations[0].to).toBe('old');
+		expect(out.relations[1].to).toBe('b0');
 	});
 
 	it('trims relations only past their share, and says so', () => {

@@ -3542,8 +3542,8 @@ export class SqliteStore implements GraphStore {
     // Total count: when paginated, extract from the first row's total_count column
     // (embedded via the CTE scalar subquery). When unpaginated, use array length.
     // If no rows matched, total_count is absent so fall back to 0.
-    // totalCount starts from the LIKE query count. It may be adjusted upward
-    // after vector search adds supplementary entities that LIKE missed.
+    // totalCount starts from the LIKE query count. The entities only the vector
+    // search found are added below, including those the page has no room for.
     let totalCount = isPaginated
       ? (pageRows.length > 0 ? pageRows[0].total_count! : 0)
       : pageRows.length;
@@ -3578,7 +3578,6 @@ export class SqliteStore implements GraphStore {
             // Map KNN observation IDs (stored as TEXT) to entity IDs,
             // filtering for active observations + project scope
             const obsIds = knnRows.map(r => parseInt(r.observation_id, 10));
-            if (semanticHits) this.collectSemanticHits(obsIds, semanticHits);
             const obsToEntity = new Map<number, number>();
 
             // Temporal filters for the KNN result hydration. With asOf undefined,
@@ -3594,7 +3593,7 @@ export class SqliteStore implements GraphStore {
               const placeholders = chunk.map(() => '?').join(',');
               // Param order matches textual SQL order: chunk IN clause → obsFilter → entFilter → optional project.
               let vecSql = `
-                SELECT o.id AS obsId, e.id AS entId FROM observations o
+                SELECT o.id AS obsId, e.id AS entId, o.content FROM observations o
                 JOIN entities e ON o.entity_id = e.id
                 WHERE o.id IN (${placeholders})
                   AND ${knnObsFilter.clause}
@@ -3616,8 +3615,11 @@ export class SqliteStore implements GraphStore {
                 vecSql += ' AND (e.project = ? OR e.project IS NULL)';
                 vecParams.push(normalizedProject);
               }
-              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number }[];
-              for (const r of rows) obsToEntity.set(r.obsId, r.entId);
+              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number; content: string }[];
+              for (const r of rows) {
+                obsToEntity.set(r.obsId, r.entId);
+                semanticHits?.set(r.content, obsIds.indexOf(r.obsId));
+              }
             }
             // obsIds is closest-first and a Set keeps insertion order, so the
             // entities end up ordered by their closest observation.
@@ -3640,7 +3642,11 @@ export class SqliteStore implements GraphStore {
             // text matches left free, closest first. Added on top, as before
             // 2026-12-24, they let a limit of 5 return as many as 17 entities.
             const room = limit === undefined ? Infinity : limit - pageRows.length;
-            const newIds = [...vecEntityIds].filter(id => !allLikeIds.has(id)).slice(0, room);
+            const vecOnlyIds = [...vecEntityIds].filter(id => !allLikeIds.has(id));
+            const newIds = vecOnlyIds.slice(0, room);
+            // Counted before the cut, as relevance mode does: they are not reachable
+            // through the cursor, so the total is the only sign that they exist.
+            totalCount += vecOnlyIds.length;
 
             if (newIds.length > 0) {
               // Fetch and build the vector-only entities. Temporal filter is
@@ -3664,13 +3670,6 @@ export class SqliteStore implements GraphStore {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`Vector search augmentation failed: ${msg}`);
       }
-    }
-
-    // Adjust totalCount upward to account for vector-supplementary entities
-    // that weren't found by the LIKE query. This ensures totalCount >= entities.length,
-    // which is the safe direction for "should I fetch more?" decisions.
-    if (entities.length > totalCount) {
-      totalCount = entities.length;
     }
 
     // Relations: include vector-supplementary entities in the lookup set.
@@ -3709,22 +3708,6 @@ export class SqliteStore implements GraphStore {
       return { entities, relations: filteredRelations, nextCursor, totalCount };
     }
     return { entities, relations: allRelations, nextCursor, totalCount };
-  }
-
-  /**
-   * Records which observation texts the vector search matched, for a caller that
-   * has to show only part of a large result (result-budget.ts). Keyed by content
-   * because the returned Observation objects carry no id.
-   *
-   * @param obsIds - KNN observation ids, closest first (at most 500, see knnK)
-   * @param hits - Filled in place: content → rank, 0 = closest
-   */
-  private collectSemanticHits(obsIds: number[], hits: Map<string, number>): void {
-    const byId = this.db.prepare('SELECT content FROM observations WHERE id = ?');
-    obsIds.forEach((id, rank) => {
-      const row = byId.get(id) as { content: string } | undefined;
-      if (row && !hits.has(row.content)) hits.set(row.content, rank);
-    });
   }
 
   /**
@@ -3852,14 +3835,13 @@ export class SqliteStore implements GraphStore {
 
           if (knnRows.length > 0) {
             const obsIds = knnRows.map(r => parseInt(r.observation_id, 10));
-            if (semanticHits) this.collectSemanticHits(obsIds, semanticHits);
             // Hydrate obs → entity with the same filters as the LIKE CTE.
             const obsToEntity = new Map<number, number>();
             for (let i = 0; i < obsIds.length; i += CHUNK_SIZE) {
               const chunk = obsIds.slice(i, i + CHUNK_SIZE);
               const placeholders = chunk.map(() => '?').join(',');
               let vecSql = `
-                SELECT o.id AS obsId, e.id AS entId FROM observations o
+                SELECT o.id AS obsId, e.id AS entId, o.content FROM observations o
                 JOIN entities e ON o.entity_id = e.id AND e.superseded_at = ''
                 WHERE o.id IN (${placeholders}) AND o.superseded_at = ''
               `;
@@ -3872,8 +3854,11 @@ export class SqliteStore implements GraphStore {
                 vecSql += ' AND (e.project = ? OR e.project IS NULL)';
                 vecParams.push(normalizedProject);
               }
-              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number }[];
-              for (const r of rows) obsToEntity.set(r.obsId, r.entId);
+              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number; content: string }[];
+              for (const r of rows) {
+                obsToEntity.set(r.obsId, r.entId);
+                semanticHits?.set(r.content, obsIds.indexOf(r.obsId));
+              }
             }
             // knnRows is already distance-ordered; first-seen = best per entity.
             const seen = new Set<number>();

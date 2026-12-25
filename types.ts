@@ -263,7 +263,7 @@ export interface PaginationParams {
  */
 export interface PaginatedKnowledgeGraph extends KnowledgeGraph {
   nextCursor: string | null;  // null = no more pages
-  totalCount: number;         // Total matching entities (may vary between pages if data mutates)
+  totalCount: number;         // Total matching entities (may vary between pages if data mutates). For a search it includes entities found by meaning that did not fit the page; the cursor does not reach those
   /** Present (non-empty) only when orderBy:'relevance' ran but one of its candidate
    *  lists was LOST to an error or transient unavailability — 'fts' when the BM25
    *  query failed, 'vector' when the KNN list failed or the embedding model was

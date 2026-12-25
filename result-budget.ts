@@ -16,7 +16,7 @@
  */
 
 import { observationHint } from './context-layers.js';
-import type { Entity, Observation, PaginatedKnowledgeGraph } from './types.js';
+import type { Entity, Observation, PaginatedKnowledgeGraph, Relation } from './types.js';
 
 /** Most observations of one entity returned with their full text. */
 const FULL_PER_ENTITY = 3;
@@ -25,13 +25,18 @@ const FULL_PER_ENTITY = 3;
 const HINTS_PER_ENTITY = 10;
 
 /**
- * Largest search_nodes result, in characters of compact JSON. Compact JSON is
- * measured because Claude Code reads structuredContent, not the indented text
- * copy. In the session transcripts from 2026-04 to 2026-12, the largest search
- * result shown to a session inline was about 45,000 characters and the smallest
- * one saved to a file was about 50,000.
+ * Largest search_nodes result, in characters of compact JSON. The tool sends that
+ * same JSON as structuredContent and as text, so the limit holds for a client that
+ * reads either one.
+ *
+ * Two clients set it. In the session transcripts from 2026-04 to 2026-12, Claude
+ * Code showed search results up to about 45,000 characters and saved those from
+ * about 50,000 to a file. Codex cut the middle out of memory results at about
+ * 48,000 characters until October 2026, and in December it cut any tool output at
+ * about 40,000. The room left below 40,000 is for the lines Codex adds and for text
+ * that takes more than one byte per character.
  */
-export const SEARCH_RESULT_CHAR_BUDGET = 48_000;
+export const SEARCH_RESULT_CHAR_BUDGET = 36_000;
 
 /**
  * Upper limit on the share of the budget kept free of full texts so that hints
@@ -52,7 +57,7 @@ const RELATION_SHARE = 0.25;
 export type ShapedEntity = Entity & {
 	/** All active observations the entity has. */
 	observationCount?: number;
-	/** `date [memoryType] hint`, newest first. */
+	/** One line per observation, newest first; see hintLine. */
 	unshownHints?: string[];
 	/** How many observations are neither shown nor hinted, by memoryType. */
 	unshownCounts?: Record<string, number>;
@@ -65,23 +70,49 @@ export type ShapedSearchResult = Omit<PaginatedKnowledgeGraph, 'entities'> & {
 };
 
 /**
+ * Reduces text to its words: lower case, accents removed, everything that is not
+ * a letter or digit turned into one space, with a space at each end so that
+ * `includes` on two results compares whole words. This follows the tokenizer of
+ * the full-text index (unicode61, remove_diacritics 2 in sqlite-store.ts), so a
+ * row that index found is recognized here too.
+ */
+function wordsOf(text: string): string {
+	return ` ${text.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+}
+
+/** True when the query is the entity's name, however it is punctuated, or mentions the whole name. */
+function isNamed(entityName: string, query: string): boolean {
+	const name = wordsOf(entityName);
+	const asked = wordsOf(query);
+	if (name.trim() === '') return false;
+	return asked.includes(name) || asked.replaceAll(' ', '') === name.replaceAll(' ', '');
+}
+
+/**
  * Orders one entity's observations by how likely each is to be the reason the
  * entity was found, best first.
  *
  * Order of the keys: the requested memoryType, then text containing the whole
- * query, then semantic-search hits (closest first), then the number of query
- * words present, then newest. Semantic hits rank above word counts because for a
- * query of several words they are usually the only reason the entity matched, and
- * common words would otherwise push the matching row out.
+ * query, then text containing every word of it, then semantic-search hits
+ * (closest first), then the number of query words present, then newest. Semantic
+ * hits rank above word counts because for a query of several words they are
+ * usually the only reason the entity matched, and common words would otherwise
+ * push the matching row out. That risk is small when every word is required.
  *
+ * Words that are in the entity's name are not required of its rows: they say
+ * which entity is meant, and its rows seldom repeat them. When that is every word
+ * of the query, the entity was found by its name and all its rows are direct.
+ *
+ * @param entityName - Name of the entity the observations belong to
  * @param observations - The entity's observations, as the store returned them
  * @param query - The caller's raw search text
  * @param memoryType - The caller's memoryType filter, if any
  * @param semanticHits - Observation content → closeness rank (0 = closest), filled by searchNodes
- * @returns A new array; `direct` marks the rows found by type, whole query or semantic search,
- *   which all sort before the rest. The input is not modified.
+ * @returns A new array; `direct` marks the rows found by name, by type, by the whole query, by
+ *   all its words or by semantic search. They sort before the rest. The input is not modified.
  */
 export function rankObservations(
+	entityName: string,
 	observations: readonly Observation[],
 	query: string,
 	memoryType: string | undefined,
@@ -90,15 +121,21 @@ export function rankObservations(
 	const phrase = query.trim().toLowerCase();
 	// Words of one or two letters match almost any text, so they carry no signal.
 	const words = [...new Set(phrase.split(/\s+/).filter(w => w.length > 2))];
+	const inName = wordsOf(entityName);
+	const asked = wordsOf(query).split(' ').filter(w => w !== '');
+	const required = asked.filter(w => !inName.includes(` ${w} `));
+	const byName = asked.length > 0 && required.length === 0;
 	const keyed = observations.map(o => {
 		const text = o.content.toLowerCase();
 		const typed = memoryType !== undefined && o.memoryType === memoryType ? 1 : 0;
 		const whole = phrase !== '' && text.includes(phrase) ? 1 : 0;
+		const plain = required.length > 0 ? wordsOf(o.content) : '';
+		const every = required.length > 0 && required.every(w => plain.includes(` ${w} `)) ? 1 : 0;
 		const closeness = -(semanticHits.get(o.content) ?? Infinity);
 		return {
 			o,
-			direct: typed === 1 || whole === 1 || closeness > -Infinity,
-			keys: [typed, whole, closeness, words.filter(w => text.includes(w)).length],
+			direct: byName || typed === 1 || whole === 1 || every === 1 || closeness > -Infinity,
+			keys: [typed, whole, every, closeness, words.filter(w => text.includes(w)).length],
 		};
 	});
 	keyed.sort((a, b) => {
@@ -116,16 +153,25 @@ function cost(item: unknown): number {
 	return JSON.stringify(item).length + 1;
 }
 
-/** One observation as a single line: date, type and short text. */
+/**
+ * One observation as a single line: date, type and short text. A summary is marked
+ * because its words need not occur in the row, so a search for them may miss it.
+ * An end date is shown so that a fact that has stopped being true does not read as
+ * current.
+ */
 function hintLine(o: Observation): string {
 	// Line breaks in the text would make the hint look like several.
 	const text = observationHint(o.content, o.summary).replace(/\s+/g, ' ');
-	return `${o.createdAt.slice(0, 10)} [${o.memoryType ?? 'unclassified'}] ${text}`;
+	const until = o.validUntil ? `(until ${o.validUntil.slice(0, 10)}) ` : '';
+	const source = o.summary != null ? 'summary: ' : '';
+	return `${o.createdAt.slice(0, 10)} [${o.memoryType ?? 'unclassified'}] ${until}${source}${text}`;
 }
 
 /** Counts observations by memoryType; untyped ones are counted as `unclassified`. */
 function countByType(observations: readonly Observation[]): Record<string, number> {
-	const counts: Record<string, number> = {};
+	// No prototype: memoryType is free text, and on a plain object a type named
+	// 'constructor' would find the inherited function instead of a missing count.
+	const counts: Record<string, number> = Object.create(null);
 	for (const o of observations) {
 		const type = o.memoryType ?? 'unclassified';
 		counts[type] = (counts[type] ?? 0) + 1;
@@ -133,9 +179,14 @@ function countByType(observations: readonly Observation[]): Record<string, numbe
 	return counts;
 }
 
-/** Newest first. ISO 8601 UTC strings sort by time when compared as text. */
+/**
+ * Newest first. ISO 8601 UTC strings sort by time when compared as text. Rows
+ * migrated without a date hold the word 'unknown', which would sort as newest, so
+ * they are compared as an empty string and come last.
+ */
 function newestFirst(a: Observation, b: Observation): number {
-	return b.createdAt < a.createdAt ? -1 : b.createdAt > a.createdAt ? 1 : 0;
+	const [x, y] = [a, b].map(o => (o.createdAt === 'unknown' ? '' : o.createdAt));
+	return y < x ? -1 : y > x ? 1 : 0;
 }
 
 /**
@@ -173,9 +224,10 @@ function takeInRounds(queues: readonly (readonly unknown[])[], taken: number[], 
  * What the budget cuts is not lost silently: a full text that does not fit can
  * become a hint, and a hint that does not fit is counted.
  *
- * Entities themselves are always kept, so a page of very many can end over the
- * budget; dropping one would break cursor paging, which resumes after the last
- * entity of the page.
+ * Entities themselves are always kept, because dropping one here would break
+ * cursor paging, which resumes after the last entity of the page. A page of very
+ * many with long names can therefore end over the budget; the search_nodes handler
+ * then asks the store for a shorter page.
  *
  * @param result - What store.searchNodes returned; not modified
  * @param query - The caller's raw search text
@@ -190,9 +242,12 @@ export function shapeSearchResult(
 	semanticHits: ReadonlyMap<string, number>,
 	budget: number = SEARCH_RESULT_CHAR_BUDGET,
 ): ShapedSearchResult {
+	// SUPERSEDES first: without it, an entity that has been replaced reads as current.
+	const isReplacement = (r: Relation) => r.relationType.toUpperCase() === 'SUPERSEDES';
+	const byWeight = [...result.relations.filter(isReplacement), ...result.relations.filter(r => !isReplacement(r))];
 	const relationsKept = [0];
-	takeInRounds([result.relations], relationsKept, budget * RELATION_SHARE);
-	const relations = result.relations.slice(0, relationsKept[0]);
+	takeInRounds([byWeight], relationsKept, budget * RELATION_SHARE);
+	const relations = byWeight.slice(0, relationsKept[0]);
 	const relationsOmitted = result.relations.length - relations.length;
 	const outer = { ...result, relations, ...(relationsOmitted > 0 ? { relationsOmitted } : {}) };
 
@@ -210,13 +265,17 @@ export function shapeSearchResult(
 		.reduce((sum, o) => sum + cost(hintLine(o)), 0);
 	const heldBack = Math.min(hintsWanted, budget * HINT_SHARE);
 
-	// Full texts: direct matches of every entity first, then whatever else fits.
+	// Full texts: one for each entity the query names, since its own rows seldom repeat
+	// its name and so match nothing; then direct matches of every entity; then
+	// whatever else fits.
 	const ranked = result.entities.map(e =>
-		rankObservations(e.observations, query, memoryType, semanticHits).slice(0, FULL_PER_ENTITY));
+		rankObservations(e.name, e.observations, query, memoryType, semanticHits).slice(0, FULL_PER_ENTITY));
 	// summary is only for hints; the tool's schema has no such field on observations.
 	const full = ranked.map(rows => rows.map(({ o: { summary: _unused, ...shown } }) => shown));
 	const shown = result.entities.map(() => 0);
-	const afterMatches = takeInRounds(full.map((rows, i) => rows.filter((_, k) => ranked[i][k].direct)), shown, space - heldBack);
+	const named = full.map((rows, i) => (isNamed(result.entities[i].name, query) ? rows.slice(0, 1) : []));
+	const afterNamed = takeInRounds(named, shown, space - heldBack);
+	const afterMatches = takeInRounds(full.map((rows, i) => rows.filter((_, k) => ranked[i][k].direct)), shown, afterNamed);
 	const afterFull = takeInRounds(full, shown, afterMatches);
 
 	const unshown = result.entities.map((e, i) => {

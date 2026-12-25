@@ -43,7 +43,9 @@ export interface UnfeaturedL1 {
  * search_nodes (result-budget.ts), so both shorten a row the same way.
  */
 export function observationHint(content: string, summary: string | null | undefined): string {
-  return summary ?? (content.length > AUTO_HINT_CHARS ? content.slice(0, AUTO_HINT_CHARS) + '...' : content);
+  if (summary != null || content.length <= AUTO_HINT_CHARS) return summary ?? content;
+  // slice counts UTF-16 units, so it can cut an emoji in half; drop a leading half left at the end.
+  return content.slice(0, AUTO_HINT_CHARS).replace(/[\uD800-\uDBFF]$/, '') + '...';
 }
 
 /**

@@ -17,7 +17,7 @@ import { migrateJsonToJsonl } from './jsonl-reader.js';
 import { RELATION_TYPE_GUIDANCE } from './relation-types.js';
 import { SqliteStore } from './sqlite-store.js';
 import { normalizeEntityName } from './normalize-name.js';
-import { shapeSearchResult } from './result-budget.js';
+import { SEARCH_RESULT_CHAR_BUDGET, shapeSearchResult, type ShapedSearchResult } from './result-budget.js';
 // Cosine gates are model-geometry-coupled and env-overridable (see embedding.ts);
 // the tool schemas quote/default from the resolved values so the advertised
 // numbers can never drift from the enforced ones.
@@ -328,11 +328,13 @@ const SearchOutputSchema = {
   ...PaginatedOutputSchema,
   entities: z.array(EntityOutputSchema.extend({
     observations: z.array(ObservationSchema).describe("At most three observations in full, the ones matching the query first"),
-    observationCount: z.number().optional().describe("How many active observations the entity has. Present only when some are not shown in full; open_nodes returns them all."),
-    unshownHints: z.array(z.string()).optional().describe("One line each ('date [memoryType] summary or first 100 characters') for up to ten of the newest observations not shown in full"),
+    observationCount: z.number().optional().describe("How many active observations the entity has. Present only when some are not shown in full."),
+    unshownHints: z.array(z.string()).optional().describe("One line each for up to ten of the newest observations not shown in full: 'date [memoryType] opening words', with '(until date)' if it has an end date and 'summary:' if the words are a stored summary. A hint is not the observation: never pass one as oldContent or contents to a tool that changes memory; read the full text first."),
     unshownCounts: z.record(z.number()).optional().describe("How many further observations are neither shown nor hinted, by memoryType"),
   })),
-  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many."),
+  relations: z.array(RelationOutputSchema).describe("Relations touching a returned entity, SUPERSEDES first; some are left out when relationsOmitted is present. The partner endpoint may not be in this response: it is a name. With projectId, cross-project relations are excluded."),
+  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. open_nodes returns every relation of an entity."),
+  totalCount: z.number().describe("Matching entities found, returned or not. When it is larger than what you received and nextCursor is null, the rest did not fit: repeat the search with a higher limit or more specific words before concluding that something is not recorded."),
 };
 
 const server = new McpServer({
@@ -572,7 +574,7 @@ server.registerTool(
   "search_nodes",
   {
     title: "Search Nodes",
-    description: "Search for nodes in the knowledge graph. Default order is most-recently-updated, paginated (use the returned nextCursor for subsequent pages; omit cursor for the first page). Pass orderBy:'relevance' to get the BEST-MATCHING entities instead — a rank fusion of substring, full-text (BM25), and semantic-vector matches, top-k only (no cursor, no asOf). Prefer relevance when hunting for the right memory by topic; prefer recency (default) when scanning what changed lately or when paginating. Each entity shows at most three observations in full (matches first), one-line hints for its ten newest others, and counts by memoryType for the rest; open_nodes returns all of them. The whole result has a size budget, so a large page shows less per entity. Relations: every relation TOUCHING a returned entity is included, unless relationsOmitted says some were trimmed (the partner may not be in this result — it's a name; open_nodes it for content). With projectId, cross-project relations are excluded (filtered against the whole project + global set).",
+    description: "Search for nodes in the knowledge graph. Default order is most-recently-updated, paginated (use the returned nextCursor for subsequent pages; omit cursor for the first page). Pass orderBy:'relevance' to get the BEST-MATCHING entities instead — a rank fusion of substring, full-text (BM25), and semantic-vector matches, top-k only (no cursor, no asOf). Prefer relevance when hunting for the right memory by topic; prefer recency (default) when scanning what changed lately or when paginating. Each entity shows at most three observations in full (matches first), one-line hints for its ten newest others, and counts by memoryType for the rest. The whole result has a size budget, so a smaller limit shows more of each entity. To read an observation that is only hinted, search for the hint's opening words with limit 1; for one that is only counted, search with more specific words. open_nodes returns everything about an entity, but for one with hundreds of observations the answer is too large to be shown. Relations: every relation TOUCHING a returned entity is included, unless relationsOmitted says some were trimmed (the partner may not be in this result — it's a name; open_nodes it for content). With projectId, cross-project relations are excluded (filtered against the whole project + global set).",
     inputSchema: {
       query: z.string().min(1).max(5000).describe("The search query to match against entity names, types, and observation content"),
       projectId: ProjectIdSchema,
@@ -590,14 +592,27 @@ server.registerTool(
     // has no cross-field refinement hook. The store throws a caller-readable error.
     // `limit` bounds entities, not size, so how much of each entity to show is decided
     // here rather than in the store: the store's own callers still get every observation.
-    const semanticHits = new Map<string, number>();
-    const found = await store.searchNodes(query, normalizeProjectId(projectId), { cursor, limit }, asOf, memoryType, orderBy, semanticHits);
-    const result = shapeSearchResult(found, query, memoryType, semanticHits);
+    let result: ShapedSearchResult;
+    let size = limit;
+    for (;;) {
+      const semanticHits = new Map<string, number>();
+      const found = await store.searchNodes(query, normalizeProjectId(projectId), { cursor, limit: size }, asOf, memoryType, orderBy, semanticHits);
+      result = shapeSearchResult(found, query, memoryType, semanticHits);
+      const length = JSON.stringify(result).length;
+      if (length <= SEARCH_RESULT_CHAR_BUDGET || result.entities.length <= 1) break;
+      // Only a page of very many entities with long names gets here: their names alone
+      // are over the budget. A shorter page is asked for, rather than cut here, so that
+      // the store builds a cursor that continues after the last entity returned.
+      // The page shrinks every time, because length is greater than the budget.
+      size = Math.max(1, Math.floor(result.entities.length * SEARCH_RESULT_CHAR_BUDGET / length));
+    }
     // When memoryType is set but no results found, add a hint — a typo in
     // memoryType silently returns empty and is indistinguishable from "no
     // entities of this type." The hint lists known types so the caller can
     // spot the mismatch.
-    let text = JSON.stringify(result, null, 2);
+    // Not indented, unlike the other tools: indentation made this copy 14 to 20%
+    // larger than the compact one, which is the one held to the budget.
+    let text = JSON.stringify(result);
     if (memoryType && result.entities.length === 0 && !KNOWN_MEMORY_TYPES.includes(memoryType)) {
       text += `\n\nNote: no results for memoryType '${memoryType}'. Known types: ${KNOWN_MEMORY_TYPES.join(', ')}.`;
     }

@@ -391,6 +391,7 @@ describe('Vector search integration', () => {
     expect(wide.entities.length).toBeGreaterThan(1); // positive control: there was something to cut
     const one = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 1 });
     expect(one.entities.map(e => e.name)).toEqual(['cap-violin']);
+    expect(one.totalCount).toBeGreaterThan(1); // the one left out is still counted
 
     // A text match fills the page first, so no semantic match is added.
     const text = await store.searchNodes('Quarterly tax', undefined, { limit: 1 });

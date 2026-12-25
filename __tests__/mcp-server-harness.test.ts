@@ -48,7 +48,7 @@ import { fileURLToPath } from 'url';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { GraphStore } from '../types.js';
-import type { ShapedSearchResult } from '../result-budget.js';
+import { SEARCH_RESULT_CHAR_BUDGET, type ShapedSearchResult } from '../result-budget.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -396,11 +396,95 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['needle 1', 'needle 2', 'needle 3', 'other text'] }]);
 		await store.setObservationMetadata([{ entityName: 'e', content: 'other text', summary: 'short form' }]);
 		const out = await searchNodes({ query: 'needle', limit: 5 });
-		expect(out.entities[0].unshownHints).toEqual([expect.stringMatching(/^\d{4}-\d\d-\d\d \[unclassified\] short form$/)]);
+		expect(out.entities[0].unshownHints).toEqual([expect.stringMatching(/^\d{4}-\d\d-\d\d \[unclassified\] summary: short form$/)]);
 		const opened = await client.callTool({ name: 'open_nodes', arguments: { names: ['e'] } });
 		const all = (opened.structuredContent as { entities: { observations: object[] }[] }).entities[0].observations;
 		expect(all).toHaveLength(4);
 		for (const o of all) expect(o).not.toHaveProperty('summary');
+	});
+
+	/**
+	 * Gives the current store a vector table and a stand-in for the embedding model,
+	 * so semantic matching runs without loading the real one. Every observation
+	 * containing "near" points almost the same way as any query; the rest point away.
+	 * It writes to private members because MEMORY_VECTOR_SEARCH=off, which the fast
+	 * suite needs, leaves no public way to turn vectors on.
+	 */
+	const useFakeVectors = async () => {
+		const sqliteVec = await import('sqlite-vec');
+		const internals = store as unknown as {
+			db: import('better-sqlite3').Database; vecTableExists: boolean; embeddingPipeline: unknown;
+		};
+		sqliteVec.load(internals.db);
+		internals.db.exec('CREATE VIRTUAL TABLE vec_observations USING vec0(observation_id TEXT, embedding float[2] distance_metric=cosine)');
+		const rows = internals.db.prepare('SELECT id, content FROM observations').all() as { id: number; content: string }[];
+		const insert = internals.db.prepare('INSERT INTO vec_observations (observation_id, embedding) VALUES (?, ?)');
+		rows.forEach((r, i) => insert.run(String(r.id), Buffer.from(new Float32Array(r.content.includes('near') ? [1, i / 1000] : [-1, 0]).buffer)));
+		internals.vecTableExists = true;
+		internals.embeddingPipeline = { state: { status: 'ready' }, embed: async () => new Float32Array([1, 0]) };
+	};
+
+	it('(h) counts the semantic matches that did not fit the page', async () => {
+		await store.createEntities([
+			...[1, 2, 3].map(i => ({ name: `s${i}`, entityType: 'note', observations: [`near ${i}`] })),
+			{ name: 't', entityType: 'note', observations: ['the plain words'] },
+		]);
+		await useFakeVectors();
+		// KNN looks at twice the limit, so limit 2 sees four rows: all four entities.
+		const byMeaning = await searchNodes({ query: 'zebra', limit: 2 });
+		expect(byMeaning.entities.map(e => e.name).sort()).toEqual(['s1', 's2']);
+		expect(byMeaning.nextCursor).toBeNull();
+		expect(byMeaning.totalCount).toBe(4);
+		// A text match that fills the page must not hide that others were found.
+		const byText = await searchNodes({ query: 'plain words', limit: 1 });
+		expect(byText.entities.map(e => e.name)).toEqual(['t']);
+		expect(byText.totalCount).toBe(3); // the text match plus the two nearest rows
+	});
+
+	it('(h) shows the row that full-text search found, not only newer ones', async () => {
+		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['Voil\u00e0', 'one', 'two', 'three'] }]);
+		const internals = store as unknown as { db: import('better-sqlite3').Database };
+		internals.db.prepare("UPDATE observations SET created_at = '2020-01-01T00:00:00.000Z' WHERE content LIKE 'Voil%'").run();
+		const out = await searchNodes({ query: 'voila', orderBy: 'relevance' });
+		expect(out.entities[0].observations[0].content).toBe('Voil\u00e0');
+	});
+
+	it.each([undefined, 'relevance'])('(h) shortens the page when the entities alone are too large (order %s)', async (orderBy) => {
+		const names = Array.from({ length: 100 }, (_, i) => `n${String(i).padStart(3, '0')}${'x'.repeat(396)}`);
+		await store.createEntities(names.map(name => ({ name, entityType: 'note', observations: [] })));
+		const first = await searchNodes({ query: 'note', limit: 100, orderBy });
+		expect(JSON.stringify(first).length).toBeLessThanOrEqual(SEARCH_RESULT_CHAR_BUDGET);
+		expect(first.entities.length).toBeGreaterThan(20);
+		expect(first.totalCount).toBe(100);
+		if (orderBy) return;
+		// Following the cursor still reaches every entity exactly once.
+		const seen = first.entities.map(e => e.name);
+		let cursor = first.nextCursor;
+		for (let pages = 0; cursor && pages < 10; pages++) {
+			const next = await searchNodes({ query: 'note', limit: 100, cursor });
+			seen.push(...next.entities.map(e => e.name));
+			cursor = next.nextCursor;
+		}
+		expect(cursor).toBeNull();
+		expect(seen.sort()).toEqual(names);
+	});
+
+	it('(h) keeps both copies of a full answer within what clients show', async () => {
+		await store.createEntities(Array.from({ length: 40 }, (_, i) => (
+			{ name: `e${i}`, entityType: 'note', observations: Array.from({ length: 20 }, (_, k) => `needle ${i}-${k} ${'x'.repeat(400)}`) })));
+		const res = await client.callTool({ name: 'search_nodes', arguments: { query: 'needle', limit: 40 } });
+		const text = (res.content as { text: string }[])[0].text;
+		// Codex cuts tool output at about 40,000 characters; Claude Code allows more.
+		expect(text.length).toBeLessThan(38_000);
+		expect(JSON.parse(text)).toEqual(res.structuredContent);
+		expect(text.length).toBeGreaterThan(30_000); // positive control: the answer really was full
+	});
+
+	it('(h) ranks rows of the requested type first', async () => {
+		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['needle 1', 'needle 2', 'needle 3', 'a needle rule'] }]);
+		await store.setObservationMetadata([{ entityName: 'e', content: 'a needle rule', memoryType: 'procedure' }]);
+		const out = await searchNodes({ query: 'needle', memoryType: 'procedure' });
+		expect(out.entities[0].observations[0].content).toBe('a needle rule');
 	});
 
 	it('(h) declares the added fields, which the advertised schema would otherwise forbid', async () => {

@@ -100,7 +100,7 @@ Add to your MCP server configuration:
 | `invalidate_relations` | Mark relations as no longer active. Preserves history. Idempotent | `relations[]` (from, to, relationType) |
 | `set_observation_metadata` | Update importance, context layer, memory type, valid-time, and/or summary on existing observations in-place | `updates[]` (entityName, content, importance?, contextLayer?, memoryType?, validFrom?, validUntil?, summary?) |
 | `read_graph` | Read the knowledge graph (paginated, sorted by most recently updated) | `projectId?`, `asOf?`, `cursor?`, `limit?` |
-| `search_nodes` | Search entities by name, type, or observation content. LIKE + semantic vector search; optional relevance ranking | `query`, `projectId?`, `memoryType?`, `orderBy?`, `asOf?`, `cursor?`, `limit?` |
+| `search_nodes` | Search entities by name, type, or observation content. LIKE + semantic vector search; optional relevance ranking. Shows up to three observations per entity in full, hints and counts for the rest | `query`, `projectId?`, `memoryType?`, `orderBy?`, `asOf?`, `cursor?`, `limit?` |
 | `open_nodes` | Retrieve specific entities by name with full relations | `names[]`, `projectId?`, `asOf?` |
 | `check_duplicates` | Pre-write semantic duplicate check — embeds candidates and reports similar existing observations without writing | `candidates[]` (entityName, content) |
 | `get_connected_context` | Bounded multi-hop graph traversal from a seed entity. Structure-only, with directed-cycle detection | `seedEntity`, `maxHops?`, `direction?`, `maxNodes?`, `relationTypes?`, `projectId?`, `asOf?` |
@@ -159,7 +159,7 @@ The JSONL flat-file backend was deprecated since v1.0.0 and removed in v1.6.0. S
 
 - **Entity names are globally unique** across all projects (relations use names as FK)
 - **Project filtering is advisory**, not a security boundary
-- **Paginated relations use either-endpoint semantics** — each page carries every relation touching one of its entities (the partner may be on another page; it's a name — `open_nodes` it for content). The deduped union across all pages is the complete active relation set
+- **Paginated relations use either-endpoint semantics** — each page carries every relation touching one of its entities (the partner may be on another page; it's a name — `open_nodes` it for content). The deduped union across all pages is the complete active relation set. `search_nodes` may leave some out to stay readable and then reports `relationsOmitted`
 - **Vector search is best-effort** — degrades to LIKE-only if model/extension unavailable
 - **vec0 is brute-force KNN** — fine at current scale, consider ANN at ~50,000+ observations
 - **Context layers and memory types are caller-managed** — the server stores them but does not auto-classify
