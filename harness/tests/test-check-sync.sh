@@ -291,6 +291,15 @@ chmod -x "$TMP/scratch-hooks/pre-push"
 expect "scratch: a pre-push hook that is not executable -> WARN" 0 "^WARN: .*not executable" -- "$SC"
 ln -sf "$S/.githooks/pre-push" "$TMP/scratch-hooks/pre-push"
 expect "scratch: a link to the repo's own .githooks -> WARN" 0 "^WARN: .*not a copy" -- "$SC"
+# A copy kept in some other folder named .githooks is a copy (FX-7).
+mkdir -p "$TMP/personal/.githooks"
+cp "$PREPUSH" "$TMP/personal/.githooks/pre-push"
+g config core.hooksPath "$TMP/personal/.githooks"
+if out="$("$SC" 2>&1)" && [[ "$out" == SYNC:* && "$out" != *WARN* ]]; then
+	ok "scratch: a copy in another .githooks folder does not warn"
+else
+	bad "scratch: a copy in another .githooks folder warns, or the check failed ($out)"
+fi
 g config core.hooksPath .githooks
 expect "scratch: core.hooksPath set to .githooks -> WARN" 0 "^WARN: .*not a copy" -- "$SC"
 g config core.hooksPath "$TMP/scratch-hooks"
@@ -327,7 +336,7 @@ expect "scratch: a hook that links to its deployed copy -> exit 2" 2 "^ERROR: ha
 g mv harness/hooks harness/lifecycle
 ln -s "$CLAUDE_HOME/hooks" "$S/harness/hooks"
 commit_as folder-link-out
-expect "scratch: a hooks folder that links to the deployed one -> exit 2" 2 "^ERROR: harness/hooks .*not in the repo" -- "$SC" --ref folder-link-out
+expect "scratch: a hooks folder that links to the deployed one -> exit 2" 2 "^ERROR: harness/hooks/.*not in the repo" -- "$SC" --ref folder-link-out
 
 # This one works in the working tree, where install.sh follows it, but not in the
 # unpacked commit (XFK-2).
@@ -341,6 +350,21 @@ ln -s ../../no-such-folder "$S/harness/skills/demo"
 commit_as broken-skill
 expect "scratch: a broken skill-folder symlink -> exit 2" 2 "^ERROR: harness/skills/demo .*not in the repo" -- "$SC" --ref broken-skill
 
+# Links to things that are never compared must not block a push (FX-3): a folder,
+# which install.sh does not install, and a file of a skill that is not deployed.
+mkdir -p "$TMP/shared"
+ln -s ../../../shared "$S/harness/hooks/fixtures"
+commit_as folder-link
+expect "scratch: a link to a folder outside the repo is ignored" 0 "^SYNC: all 2 hook and skill files" -- "$SC" --ref folder-link
+mkdir -p "$S/harness/skills/absent"
+ln -s ../../../../outside.sh "$S/harness/skills/absent/SKILL.md"
+commit_as absent-skill-link
+expect "scratch: a link in a skill that is not deployed only warns" 0 "^WARN: skills/absent/SKILL.md" -- "$SC" --ref absent-skill-link
+mkdir -p "$S/harness/skills/absent"
+ln -s no-such-file "$S/harness/skills/absent/SKILL.md"
+commit_as absent-skill-broken
+expect "scratch: a broken link in a skill that is not deployed -> exit 2" 2 "^ERROR: harness/skills/absent/SKILL.md .*not in the repo" -- "$SC" --ref absent-skill-broken
+
 chmod 000 "$CLAUDE_HOME/hooks/plain.sh"
 expect "scratch: an unreadable deployed file -> exit 2, not DIFFERS" 2 "^ERROR: cannot read" -- "$SC"
 chmod 644 "$CLAUDE_HOME/hooks/plain.sh"
@@ -350,7 +374,8 @@ chmod 644 "$CLAUDE_HOME/hooks/plain.sh"
 mkdir -p "$S/harness/skills/demo" "$TMP/no-hooks-home/skills/demo"
 echo "skill" > "$S/harness/skills/demo/SKILL.md"
 echo "edited" > "$TMP/no-hooks-home/skills/demo/SKILL.md"
-expect "scratch: an edited skill counts without a deployed hooks folder" 1 "^DIFFERS  skills/demo/SKILL.md" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
+expect "scratch: without deployed hooks, an edited skill is listed" 0 "^DIFFERS  skills/demo/SKILL.md" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
+expect "scratch: without deployed hooks, an edited skill warns and does not block" 0 "^WARN: 1 of 1 skill files" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
 rm "$TMP/no-hooks-home/skills/demo/SKILL.md" && rmdir "$TMP/no-hooks-home/skills/demo"
 expect "scratch: only other skills deployed -> SKIP, exit 0" 0 "^SKIP: none of" -- env CLAUDE_HOME="$TMP/no-hooks-home" "$SC"
 rm "$S/harness/skills/demo/SKILL.md"

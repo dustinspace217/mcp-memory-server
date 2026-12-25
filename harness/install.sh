@@ -105,6 +105,16 @@ count_hooks() {
 	echo "$count"
 }
 
+# count_skills — print how many skill folders install_skills will install, with
+# the same glob as that function, for the same reason (FX-5, WP-4).
+count_skills() {
+	local count=0 dir
+	for dir in "$HARNESS_DIR"/skills/*/; do
+		[[ -d "$dir" ]] && count=$((count + 1))
+	done
+	echo "$count"
+}
+
 show_plan() {
 	heading "Memory harness installer"
 	cat <<-EOF
@@ -123,7 +133,7 @@ show_plan() {
 
 	  ${C_DIM}Files to install:${C_OFF}
 	    $(count_hooks) hooks into $CLAUDE_HOME/hooks/
-	    $(find "$HARNESS_DIR/skills" -mindepth 1 -maxdepth 1 -type d | wc -l) skills into $CLAUDE_HOME/skills/
+	    $(count_skills) skills into $CLAUDE_HOME/skills/
 
 	  ${C_DIM}Existing files will be backed up with suffix:${C_OFF}
 	    $BACKUP_SUFFIX
@@ -185,7 +195,9 @@ install_file_with_substitution() {
 	if [[ $DRY_RUN -eq 1 ]]; then
 		say "  ${C_DIM}[dry-run] sed-substitute $src → $target${C_OFF}"
 		[[ "$make_exec" == "1" ]] && say "  ${C_DIM}[dry-run] chmod +x $target${C_OFF}"
-		return
+		# 0, not a bare return: that passes on the failed test above, and set -e
+		# then ends the dry run at the first file without an exec bit (XFA-12).
+		return 0
 	fi
 	substitute_paths "$src" > "$target"
 	if [[ "$make_exec" == "1" ]]; then

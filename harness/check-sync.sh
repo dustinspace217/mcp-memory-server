@@ -19,7 +19,8 @@
 # a synced but uncommitted tree let a drifted commit through). Honors
 # CLAUDE_HOME / WORKSPACE_BASE / AUDIT_STATE_DIR like install.sh does.
 # Returns (exit code): 0 = every file in sync, or SKIP (nothing deployed on
-# this machine to compare); 1 = at least one file differs or is missing; 2 = the check
+# this machine to compare); 1 = at least one file differs or is missing (only a
+# warning, and 0, when just skills are deployed, no hooks); 2 = the check
 # could not run (bad argument, unreadable commit, a path paths.sh refuses, a
 # symlink with nothing in the repo to compare, a file that cannot be read, or
 # zero hook files found, which would otherwise read as a vacuous "all in sync").
@@ -77,7 +78,7 @@ if hook="$(git -C "$REPO_ROOT" rev-parse --git-path hooks/pre-push 2>/dev/null)"
 	[[ -L "$hook" ]] && link=" (a symlink to $(readlink "$hook"))"
 	if [[ ! -f "$hook" ]]; then
 		echo "WARN: no pre-push hook at $hook, so pushes from this clone are not checked $see."
-	elif [[ "$(realpath "$hook")" == */.githooks/pre-push ]]; then
+	elif [[ "$hook" -ef "$REPO_ROOT/.githooks/pre-push" ]]; then
 		echo "WARN: $hook$link is not a copy but the .githooks file itself, so any branch you check out supplies the hook that runs. Install a copy $see."
 	elif [[ ! -x "$hook" ]]; then
 		echo "WARN: $hook$link is not executable, so git ignores it and pushes from this clone are not checked (chmod +x it)."
@@ -117,23 +118,32 @@ if [[ -n "$ref" ]]; then
 fi
 src_dir="$root/harness"
 
-# Stop on a symlink that leaves nothing in the repo to compare. One that leads
-# out of the repo can end at the deployed copy, which would then be compared with
-# itself (AT-3); one that leads nowhere, or nowhere once the commit is unpacked,
-# would be skipped without a word (TA-2, XFK-2). Only links need the test, at each
-# level the loop below walks through. Bounded like that loop. realpath on both
-# sides, since the temporary folder may itself sit behind a symlink.
-real_root="$(realpath "$root")" || exit 2
-for src in "$src_dir" "$src_dir"/{hooks,skills} "$src_dir"/hooks/* "$src_dir"/skills/* "$src_dir"/skills/*/*; do
-	[[ -L "$src" ]] || continue
-	[[ -e "$src" && "$(realpath "$src")" == "$real_root"/* ]] && continue
-	echo "ERROR: ${src#"$root/"}${ref:+ at $ref} is a symlink to $(readlink "$src"), which is not in the repo, so it cannot be compared." >&2
+# Stop on a broken symlink: the loop below would skip it without a word (TA-2).
+# With --ref that includes a relative link out of the repo, which install.sh can
+# follow from this clone but which leads nowhere once the commit is unpacked
+# (XFK-2). $here is where it leads from this clone (-m, since the link's own folder
+# may not exist in the branch that is checked out). Two such links are never
+# compared, so they do not stop the check (FX-3): one to a folder where install.sh
+# takes only files, and one in a skill that is not deployed. Bounded like that loop.
+for src in "$src_dir"/skills "$src_dir"/skills/* "$src_dir"/hooks/* "$src_dir"/skills/*/*; do
+	[[ -L "$src" && ! -e "$src" ]] || continue
+	name="${src#"$src_dir/"}"
+	here="$(realpath -m "$HARNESS_DIR/$(dirname "$name")/$(readlink "$src")")"
+	[[ -d "$here" && ( "$name" == hooks/* || "$name" == skills/*/* ) ]] && continue
+	skill="${name#skills/}"
+	if [[ -e "$here" && "$name" == skills/* && ! -d "$CLAUDE_HOME/skills/${skill%%/*}" ]]; then
+		echo "WARN: $name is in the repo, but that skill is not deployed on this machine."
+		continue
+	fi
+	echo "ERROR: harness/$name${ref:+ at $ref} is a symlink to $(readlink "$src"), which is not in the repo, so it cannot be compared." >&2
 	exit 2
 done
 # Refuse up front if paths.sh rejects a configured path, so that failure is an
 # ERROR (exit 2), not a DIFFERS line for every file.
 substitute_paths - </dev/null >/dev/null || exit 2
 
+# realpath, since the temporary folder may itself sit behind a symlink.
+real_root="$(realpath "$root")" || exit 2
 checked=0
 hooks_found=0
 drifted=0
@@ -154,6 +164,12 @@ for src in "$src_dir"/hooks/* "$src_dir"/skills/*/*; do
 	if [[ "$name" == hooks/* ]]; then
 		hooks_found=$((hooks_found + 1))
 		[[ -d "${target%/*}" ]] || continue   # no deployed hooks folder: the SKIP line above says so
+	fi
+	# A file reached through a link out of the repo can be the deployed copy, which
+	# would then be compared with itself (AT-3).
+	if [[ "$(realpath "$src")" != "$real_root"/* ]]; then
+		echo "ERROR: harness/$name${ref:+ at $ref} leads through a symlink to $(realpath "$src"), which is not in the repo, so it cannot be compared." >&2
+		exit 2
 	fi
 	checked=$((checked + 1))
 	if [[ ! -f "$target" ]]; then
@@ -177,6 +193,12 @@ if [[ $hooks_found -eq 0 ]]; then
 fi
 if [[ $checked -eq 0 ]]; then
 	echo "SKIP: none of this repo's hooks or skills are deployed on this machine."
+	exit 0
+fi
+# Without deployed hooks this machine may not use the harness at all, and a skill
+# with the same name may be somebody else's, so do not block a push over it (FX-8).
+if [[ $drifted -gt 0 && ! -d "$CLAUDE_HOME/hooks" ]]; then
+	echo "WARN: $drifted of $checked skill files differ${ref:+ (at $ref)}. No hooks are deployed here, so these may be unrelated skills with the same names; not counted as a difference."
 	exit 0
 fi
 if [[ $drifted -gt 0 ]]; then
