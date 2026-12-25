@@ -3379,7 +3379,7 @@ export class SqliteStore implements GraphStore {
    * @param pagination - Optional cursor and limit for paginated results; omit for all results
    * @returns PaginatedKnowledgeGraph with matching entities, relations, nextCursor, and totalCount
    */
-  async searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy): Promise<PaginatedKnowledgeGraph> {
+  async searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy, semanticHits?: Map<string, number>): Promise<PaginatedKnowledgeGraph> {
     // Relevance mode is top-k only: rank is query-relative and shifts under
     // mutation, so a keyset cursor over it would silently skip or duplicate
     // results; and the FTS index holds only current content, so historical
@@ -3482,7 +3482,7 @@ export class SqliteStore implements GraphStore {
     // untouched: existing callers (SessionStart hooks, paginating consumers) see
     // byte-identical behavior when orderBy is omitted.
     if (orderBy === 'relevance') {
-      return this.searchNodesRanked(cteSql, cteParams, query, normalizedProject, memoryType, clampLimit(pagination?.limit));
+      return this.searchNodesRanked(cteSql, cteParams, query, normalizedProject, memoryType, clampLimit(pagination?.limit), semanticHits);
     }
 
     // Build WHERE conditions for the outer query on the entities table.
@@ -3575,6 +3575,7 @@ export class SqliteStore implements GraphStore {
             // Map KNN observation IDs (stored as TEXT) to entity IDs,
             // filtering for active observations + project scope
             const obsIds = knnRows.map(r => parseInt(r.observation_id, 10));
+            if (semanticHits) this.collectSemanticHits(obsIds, semanticHits);
             const vecEntityIds = new Set<number>();
 
             // Temporal filters for the KNN result hydration. With asOf undefined,
@@ -3697,6 +3698,22 @@ export class SqliteStore implements GraphStore {
   }
 
   /**
+   * Records which observation texts the vector search matched, for a caller that
+   * has to show only part of a large result (result-budget.ts). Keyed by content
+   * because the returned Observation objects carry no id.
+   *
+   * @param obsIds - KNN observation ids, closest first (at most 500, see knnK)
+   * @param hits - Filled in place: content → rank, 0 = closest
+   */
+  private collectSemanticHits(obsIds: number[], hits: Map<string, number>): void {
+    const byId = this.db.prepare('SELECT content FROM observations WHERE id = ?');
+    obsIds.forEach((id, rank) => {
+      const row = byId.get(id) as { content: string } | undefined;
+      if (row && !hits.has(row.content)) hits.set(row.content, rank);
+    });
+  }
+
+  /**
    * Relevance-ranked search: fuses three entity-level candidate lists with
    * weighted Reciprocal Rank Fusion (rank-fusion.ts) and returns the top-k.
    *
@@ -3733,6 +3750,7 @@ export class SqliteStore implements GraphStore {
     normalizedProject: string | undefined,
     memoryType: string | undefined,
     limit: number,
+    semanticHits?: Map<string, number>,
   ): Promise<PaginatedKnowledgeGraph> {
     // List 1 — LIKE candidates from the shared CTE, recency-ordered (no cursor,
     // no LIMIT: the fused union IS the honest totalCount, and the corpus is
@@ -3820,6 +3838,7 @@ export class SqliteStore implements GraphStore {
 
           if (knnRows.length > 0) {
             const obsIds = knnRows.map(r => parseInt(r.observation_id, 10));
+            if (semanticHits) this.collectSemanticHits(obsIds, semanticHits);
             // Hydrate obs → entity with the same filters as the LIKE CTE.
             const obsToEntity = new Map<number, number>();
             for (let i = 0; i < obsIds.length; i += CHUNK_SIZE) {

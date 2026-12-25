@@ -361,6 +361,23 @@ describe('Vector search integration', () => {
     expect(rel.rankingDegraded).toBeUndefined();
   });
 
+  it('searchNodes reports which observation the vector search matched, in both orders', async () => {
+    // Without this the trimming in result-budget.ts could not tell which row of a
+    // large entity answered the query when the two share no words.
+    await store.createEntities([
+      { name: 'mixed-notes', entityType: 'note', observations: ['Telescope mount alignment for astrophotography', 'Sourdough bread recipe'] },
+    ]);
+    await new Promise(r => setTimeout(r, 500)); // embeddings are written after the call returns
+    for (const orderBy of ['recency', 'relevance'] as const) {
+      const hits = new Map<string, number>();
+      await store.searchNodes('stargazing equipment', undefined, { limit: 10 }, undefined, undefined, orderBy, hits);
+      // Compared, not pinned to 0: the store is shared, so other tests' rows rank too.
+      const mount = hits.get('Telescope mount alignment for astrophotography');
+      expect(mount).toBeDefined();
+      expect(mount!).toBeLessThan(hits.get('Sourdough bread recipe') ?? Infinity);
+    }
+  });
+
   it('find_precedents rerank: fusion runs, floor still gates, graph-favored order holds', async () => {
     // Scope note: PPR's rank CONTRIBUTION is pinned at unit level (exact power-
     // iteration values in pagerank.test.ts; fusion weights in rank-fusion tests).

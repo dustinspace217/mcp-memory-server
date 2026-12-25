@@ -591,8 +591,11 @@ export interface GraphStore {
    *  @param asOf - Optional ISO 8601 UTC timestamp for point-in-time queries
    *  @param memoryType - Optional filter: only return entities with at least one observation of this type (e.g., 'procedure', 'decision')
    *  @param orderBy - 'recency' (default, historical behavior) or 'relevance' (RRF over
-   *    LIKE/FTS/vector lists, top-k, no cursor). Incompatible with cursor and asOf — throws. */
-  searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy): Promise<Readonly<PaginatedKnowledgeGraph>>;
+   *    LIKE/FTS/vector lists, top-k, no cursor). Incompatible with cursor and asOf — throws.
+   *  @param semanticHits - Optional empty map the store fills with the observation texts the
+   *    vector search matched (content → rank, 0 = closest). An out-parameter rather than a result
+   *    field, so the result every other caller sees is unchanged. */
+  searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy, semanticHits?: Map<string, number>): Promise<Readonly<PaginatedKnowledgeGraph>>;
   /** Retrieves specific entities by exact name match plus connected relations.
    *  Non-existent names are silently skipped. Use this instead of readGraph when you
    *  need full relation context for a known set of entities.
