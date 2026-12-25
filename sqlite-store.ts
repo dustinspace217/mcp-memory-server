@@ -1889,6 +1889,26 @@ export class SqliteStore implements GraphStore {
   }
 
   /**
+   * Removes the vectors of several prospective triggers. Receives trigger ids (an id
+   * without a vector is fine); returns nothing. Called INSIDE the caller's transaction
+   * by the trigger sweep, by firing and by hard delete, which each pass all their ids
+   * in one call: a DELETE filtered on the vec0 auxiliary column scans the whole table,
+   * so this costs one scan per 900-id chunk instead of one per id (issue #96).
+   *
+   * Unlike deleteVectorsFor this THROWS on failure, so the caller's transaction rolls
+   * back. In the sweep, carrying on would insert a second vector beside the old one;
+   * when firing or deleting, it would commit half of the operation.
+   */
+  private dropTriggerVectors(triggerIds: number[]): void {
+    if (!this.vecTableExists) return; // vectors off: there is no vec_triggers table
+    for (let i = 0; i < triggerIds.length; i += CHUNK_SIZE) {
+      const chunk = triggerIds.slice(i, i + CHUNK_SIZE).map(id => String(id));
+      const placeholders = chunk.map(() => '?').join(', ');
+      this.db.prepare(`DELETE FROM vec_triggers WHERE trigger_id IN (${placeholders})`).run(...chunk);
+    }
+  }
+
+  /**
    * vec_triggers analogue of syncEmbedding — keeps a prospective trigger's
    * embedding in sync. Never throws (best-effort, mirrors syncEmbedding).
    * 'upsert' embeds trigger_text as a PASSAGE (stored side) and inserts;
@@ -2123,7 +2143,6 @@ export class SqliteStore implements GraphStore {
       );
 
       if (results.length > 0 && this.db) {
-        const del = this.db.prepare('DELETE FROM vec_triggers WHERE trigger_id = ?');
         const insert = this.db.prepare('INSERT INTO vec_triggers (embedding, trigger_id) VALUES (?, ?)');
         // Same guard as the observation sweep: a trigger fired or deleted while its
         // batch was being embedded must not get a vector back. The read-first loop
@@ -2133,9 +2152,9 @@ export class SqliteStore implements GraphStore {
         try {
           let inserted = 0;
           const txn = this.db.transaction(() => {
-            for (const { id, embedding } of results) {
-              if (!isPending.get(id)) continue;
-              del.run(String(id));
+            const pending = results.filter(r => isPending.get(r.id));
+            this.dropTriggerVectors(pending.map(r => r.id));
+            for (const { id, embedding } of pending) {
               insert.run(
                 Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength),
                 String(id)
@@ -5262,7 +5281,6 @@ export class SqliteStore implements GraphStore {
        FROM prospective_triggers WHERE id = ? AND fired_at = ''${scopeClause}`
     );
     const markFired = this.db.prepare(`UPDATE prospective_triggers SET fired_at = ? WHERE id = ? AND fired_at = ''`);
-    const dropVec = this.db.prepare(`DELETE FROM vec_triggers WHERE trigger_id = ?`);
 
     // Every gate that can be decided by reading runs OUTSIDE the transaction, so a
     // check that would fire nothing (the common case, run at every session start)
@@ -5298,7 +5316,6 @@ export class SqliteStore implements GraphStore {
         if (!row) continue;   // already fired, out of scope, or gone
         const res = markFired.run(now, id);
         if (res.changes === 0) continue;   // lost a race to another checker — skip
-        dropVec.run(String(id));
         fired.push({
           id: row.id,
           triggerText: row.trigger_text,
@@ -5310,6 +5327,8 @@ export class SqliteStore implements GraphStore {
           similarity: Math.round(similarity * 1000) / 1000,
         });
       }
+      // Only what this call marked fired: a trigger skipped above keeps its vector.
+      this.dropTriggerVectors(fired.map(f => f.id));
     });
     fireTxn.immediate();
 
@@ -5353,17 +5372,15 @@ export class SqliteStore implements GraphStore {
   async deleteProspectiveTriggers(ids: number[]): Promise<number> {
     if (ids.length === 0) return 0;
     const delTrigger = this.db.prepare('DELETE FROM prospective_triggers WHERE id = ?');
-    // Only prepare the vec delete when the table exists (vectors off → no table).
-    const delVec = this.vecTableExists ? this.db.prepare('DELETE FROM vec_triggers WHERE trigger_id = ?') : null;
     let deleted = 0;
     const txn = this.db.transaction(() => {
       for (const id of ids) {
         const res = delTrigger.run(id);
         deleted += res.changes;
-        // Drop the vec row unconditionally (idempotent even if the trigger was
-        // already gone or already fired — keeps vec_triggers consistent).
-        if (delVec) delVec.run(String(id));
       }
+      // Drop the vec rows of ALL ids unconditionally (idempotent even if a trigger
+      // was already gone or already fired — keeps vec_triggers consistent).
+      this.dropTriggerVectors(ids);
     });
     txn();
     return deleted;
