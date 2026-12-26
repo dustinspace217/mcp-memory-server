@@ -47,7 +47,7 @@ This section exists so any future Claude session opening this project sees the *
 
 The server is split across these source files:
 
-### `types.ts` (~535 lines)
+### `types.ts`
 - Defines the `Entity`, `Relation`, `KnowledgeGraph`, and `Observation` types
 - Context-graph types (v1.2.0): `ConnectedNode` / `ConnectedContextOptions` / `ConnectedContextResult` (the latter carries `cycles: string[][]`) for `getConnectedContext`; `PrecedentMatch` / `FindPrecedentsOptions` / `FindPrecedentsResult` for `findPrecedents`. Both methods are declared on the `GraphStore` interface.
 - `RelationInput` type: 3-field input (from, to, relationType) for creating/deleting relations — callers never construct temporal fields
@@ -75,22 +75,22 @@ The server is split across these source files:
 - Updated `GraphStore.readGraph` and `GraphStore.searchNodes` signatures accept `PaginationParams` and return `PaginatedKnowledgeGraph`
 - `Observation` type: `{ content: string; createdAt: string }` — each observation carries an ISO 8601 UTC timestamp (or `'unknown'` for data migrated from old string format)
 
-### `rank-fusion.ts` (~110 lines)
+### `rank-fusion.ts`
 - Pure ranking math for hybrid search (v1.3.0 Phase A/B) — no DB, no model, unit-testable in Pool 1 (same rationale as `rankAndFloorPrecedents`)
 - `fuseRanks<K>(lists)` — weighted Reciprocal Rank Fusion (`score = Σ weight/(60+rank+1)`). Rank-based (not score-based) so BM25/cosine/recency/activation never need cross-scale normalization. `RRF_K = 60` (literature standard, deliberately not configurable)
 - `toFtsQuery(raw)` — FTS5 MATCH sanitizer: strips NUL bytes, DROPS tokens containing no letter/digit (they tokenize to empty phrases — probed 2026-07-02: tolerated in AND chains on current SQLite but undocumented, and a lone one matches nothing), then wraps every surviving token in double quotes (embedded `"` doubled) so operators in user input (AND/OR/NOT/NEAR/*/^/-) match literally. User input must NEVER reach MATCH unsanitized. Round-trip-tested against the real FTS5 parser with a hostile corpus
 - `activationScore(count, lastAccessedAt, nowMs)` — ACT-R base-level activation approximation `ln(1+n) − 0.5·ln(1+hours)`; -Infinity for never-accessed/sentinel; clamps future timestamps (multi-instance clock skew). Consumed by Phase B's activation rerank list
 
-### `pagerank.ts` (~100 lines)
+### `pagerank.ts`
 - `personalizedPageRank(edges, seeds, opts?)` — bounded personalized PageRank over the active relation graph (v1.3.0 Phase E, HippoRAG-2-inspired). Pure function, Pool 1-testable: undirected degree-normalized push, alpha=0.5 restart to normalized seeds, 3 iterations (~3-hop reach, matching get_connected_context's default horizon). Self-loops dropped; nodes never reached are absent from the result (callers treat absent as zero). Consumed by `findPrecedents`' `rerank` path (seeds = candidate observations' parent entities at best cosine)
 
-### `context-layers.ts` (~110 lines)
+### `context-layers.ts`
 - Two-tier L1 logic for `getContextLayers()` (v16, spec §13) — pure functions + constants, Pool 1-testable. Originally the single source of truth across BOTH backends (building it surfaced a real drift: the JSONL backend's local L1 budget had slipped to 3200 chars while SQLite's was 16000); SQLite-only since the v1.6.0 retirement, but kept factored out as pure, independently-testable logic
 - `L1_FEATURED_CHAR_BUDGET = 12000` / `L1_INDEX_CHAR_BUDGET = 4000` — the v16 split of the historical 16000-char single budget: featured = full text most-important-first (identical to pre-v16 behavior at the smaller budget); index = per-entity breadcrumbs for everything else, replacing silent truncation with a visible map
 - `buildL1Index(unfeatured)` — groups unfeatured L1 observations by entity (first-seen order = max-importance order since input is importance-DESC), builds hints (`summary ?? first 100 chars`, comma-joined, ≤200 chars), budgets on SERIALIZED entry length, drops lowest-importance entities first, always keeps the first entry
 - `indexCharCost(entries)` — serialized char cost for the caller's tokenEstimate
 
-### `cursor.ts` (~120 lines)
+### `cursor.ts`
 - Shared cursor utilities for keyset pagination — used by both store backends
 - `CursorPayload` interface: `{ u, i, n?, q }` — sort position + query fingerprint
 - `encodeCursor()` / `decodeCursor()`: base64 JSON encoding with structural validation
@@ -99,7 +99,7 @@ The server is split across these source files:
 - `readGraphFingerprint()` / `searchNodesFingerprint()`: build query fingerprints using null byte (`\0`) separator to prevent collision when projectId/query contains delimiter characters
 - Constants: `DEFAULT_PAGE_SIZE = 40`, `MAX_PAGE_SIZE = 100`
 
-### `normalize-name.ts` (~80 lines)
+### `normalize-name.ts`
 - `normalizeEntityName(input: string): string` — Layer 1 entity-name normalizer used as the identity key throughout the store
 - Deterministic, no semantic understanding: trim → Unicode NFC → strip Unicode Format chars (`/\p{Cf}/gu` — zero-width space/ZWNJ/ZWJ/BOM/soft-hyphen/word-joiner, so invisible copy-paste artifacts can't create duplicate identity keys, Issue #59) → lowercase → strip separators (`/[\s\u0000-\u001f\-_/.\\:]+/g`) → reject empty. The Cf strip is a SEPARATE `/u`-flagged replace: `\p{Cf}` requires `/u`, but the separator class has no `/u` and must not gain one (it changes escape semantics).
 - The separator class includes the **whole C0 control range** (`\u0000-\u001f`), not just `\s` (which only covers `\t\n\v\f\r`). This guarantees a normalized name can never contain `char(31)` (0x1f), which `get_connected_context` uses as its recursive-CTE path/cycle-guard delimiter — a name carrying 0x1f would split a path mid-name and corrupt cycle detection.
@@ -109,13 +109,13 @@ The server is split across these source files:
 - Turkish dotted-I caveat: `toLowerCase()` uses default locale — `İ` → `i̇` (i + combining dot). Acceptable for English-dominant projects; documented limitation.
 - Throws `Error` on empty input or input that normalizes to empty (e.g. whitespace-only or separator-only name).
 
-### `relation-types.ts` (~60 lines)
+### `relation-types.ts`
 - Documented core causal/precedent relation vocabulary so "why does this rule exist / what incident caused it" is a relation lookup, not a prose grep.
 - `CORE_RELATION_TYPES` — frozen array of the three first-class verbs: `CAUSED_BY` (effect → cause), `PRECEDENT_FOR` (earlier → later), `SUPERSEDES` (newer → older). `CoreRelationType` is the union type.
 - `RELATION_TYPE_GUIDANCE` — a human-readable directionality block (the same content as the design spec's Appendix B) that `index.ts` appends to the `create_relations` tool description, so the agent sees the canonical verbs + their from→to direction at call time.
 - **Write-time canonicalization (v1.3.0 Phase C2, both backends):** `relationTypeKey()` (trim → lowercase → whitespace/hyphens → `_`) keys incoming types; core vocabulary wins its canonical casing, exactly ONE existing active spelling with a matching key is reused, novel types store verbatim (DEF-CG-03's open vocabulary stands), and ambiguous keys (multiple pre-v13 spellings — the "ambiguity ratchet") are never guessed between: verbatim until data repair retires one spelling. `RELATION_VOCAB_FIXES` — the frozen v13 migration map (consumed only by the migration; C2 uses live lookups).
 
-### `embedding.ts` (~215 lines)
+### `embedding.ts`
 - `EmbeddingPipeline` class: wraps `@huggingface/transformers` for local ONNX embedding generation
 - `VectorState` type: `{ status: 'loading' } | { status: 'ready'; pipeline } | { status: 'failed'; error; failedAt } | { status: 'unavailable' }` — logged at every transition
 - `startLoading(onReady?)`: background model load via dynamic `import('@huggingface/transformers')`. Calls `onReady` callback when model is ready.
@@ -125,13 +125,13 @@ The server is split across these source files:
 - **Cosine gates, env-configurable (G3, 2026-07-02)**: `MEMORY_SIMILAR_THRESHOLD` (default 0.85), `MEMORY_DUPLICATE_THRESHOLD` (0.80), `MEMORY_PRECEDENT_FLOOR` (0.25), and `MEMORY_TRIGGER_THRESHOLD` (default 0.50, v1.7.0 — the `check_prospective_triggers` firing gate, sitting between the precedent floor and the similar warning because firing INTERRUPTS with a payload) — resolved here beside the model envs because they are model-geometry-coupled and must move WITH the model (granite's random-pair cosine median ~0.77 vs MiniLM's ~0.11). Garbage values warn loudly + fall back. Recalibrate per model with `scripts/recalibrate-thresholds.py` (percentile-held mapping); the live granite deployment runs 0.969/0.934/0.798 from the 2026-07-02 run (a recalibrated trigger value is set at deploy, not baked). Tool descriptions interpolate the resolved values.
 - `prefixedInput(text, kind, prefix?)` pure helper; `EMBEDDING_DIM = 384` (the vec0 schema is fixed — candidates must be 384-dim or MRL-truncatable)
 
-### `jsonl-reader.ts` (~190 lines) — migration parser only (v1.6.0)
+### `jsonl-reader.ts` — migration parser only (v1.6.0)
 - The read half of the retired `JsonlStore`, kept ONLY as the SQLite upgrade path. NOT a `GraphStore` — no writes, no queries, no lifecycle; it exists so a deployment still holding a `.jsonl` file has a data-preserving path into SQLite (workspace rule: data-preserving before data-destructive).
 - `readJsonlGraph(path)` — slurps a `.jsonl` file into a `KnowledgeGraph` for one-time migration: per-line error isolation (malformed lines logged to stderr and skipped) plus the backward-compat deserialization the old loader carried (missing `project` → null, missing relation temporal fields → defaults, optional valid-time, legacy string observations widened, `summary` carry-through). Consumed by `SqliteStore.init()`'s migration and crash-recovery paths.
 - `normalizeObservation(obs)` — legacy string-or-object observation → `Observation`. Re-exported from `index.ts` for external consumers that used to import it from `jsonl-store`.
 - `migrateJsonToJsonl(scriptDir, jsonlPath)` — the legacy `memory.json` → `memory.jsonl` rename, the FIRST hop of the upgrade chain (`json` → `jsonl` → `db`); only fires for the default `memory.jsonl` path.
 
-### `evict.ts` (~300 lines)
+### `evict.ts`
 - Four-tier degradation and size-pressure eviction module implementing §12 of the v1.1 design spec
 - `checkAndEvict(db, dbPath)`: main entry point — checks if DB size exceeds 90% of cap, runs eviction sweep if so
 - Tier 1: hard-delete tombstoned entities (tombstoned_at > 1 year, last_accessed_at > 6 months)
@@ -143,13 +143,13 @@ The server is split across these source files:
 - Batch processing (BATCH_SIZE=500) to avoid blocking the main loop
 - `EvictionResult` interface: `{ triggered, hardDeleted, tombstoned, dbSize }`
 
-### `sqlite-store.ts` (~3900 lines)
+### `sqlite-store.ts`
 - `SqliteStore` class: SQLite backend using `better-sqlite3`
 - Implements the `GraphStore` interface
 - **Prospective memory (v1.7.0):** `prospective_triggers` table (id/trigger_text/payload/project/created_at/fired_at; fired_at '' = pending, ISO = fired, one-shot) + `vec_triggers` vec0 table (created ALONGSIDE vec_observations in the vector-setup block, not the versioned migration — same optional-extension gate; only PENDING triggers hold a vec row). `setProspectiveTrigger` inserts + fire-and-forget embeds the condition (`syncTriggerEmbedding`, passage kind, never throws; `runTriggerEmbeddingSweep` catches un-embedded pending triggers after model load). `checkProspectiveTriggers` embeds context once (query kind), KNN over `vec_triggers`, fires every pending in-scope trigger ≥ threshold (raw cosine, display-rounded) in ONE transaction (stamp fired_at + drop vec row), degrades to `{ fired: [], vectorSearchEnabled: false }` when the model/vec table is unavailable (no fallback). `listProspectiveTriggers` (pending-only by default), `deleteProspectiveTriggers` (HARD delete + vec-row removal — deliberate exception to the preservation lifecycle: triggers are ephemeral intent). The v15 model-switch guard's DELETE clears `vec_triggers` too; startup orphan cleanup drops vec rows for non-pending triggers.
 - **Provenance (v1.7.0):** `observations.source_ref TEXT NOT NULL DEFAULT ''` — optional caller-supplied `sourceRef` threaded through `createEntities`/`addObservations`/`supersedeObservations` (replacement rows), surfaced in all observation hydrations + `entityTimeline` (absent when '' — same convention as valid-time).
 - **Context-graph methods (v1.2.0):** `getConnectedContext(seedEntity, opts)` — bounded multi-hop traversal via a `WITH RECURSIVE` CTE (direction-aware `edges` CTE materialized once per call; per-path char(31)-delimited cycle guard; `GROUP BY node` + `MIN(depth)` collapses multi-path arrivals to the nearest hop). The seed is resolved project-independently (it's the anchor, not a scoped node); reached nodes are hydrated + project/temporal-filtered BEFORE the `maxNodes` cap so `truncated` stays honest. `detectDirectedCycles(relations)` — gray/black-coloring DFS over the returned edges; dedups by node-SET via `JSON.stringify(sorted)` (collision-proof + legible). `findPrecedents(query, projectId, opts)` — KNN over `vec_observations` (mirrors the dedup path), hydrate active/in-scope, then `rankAndFloorPrecedents` (module-level pure helper) gates on the raw-cosine floor, ranks raw-DESC, caps, and rounds for display only. Degrades to empty+flags (no recency fallback) when the model/vec table is unavailable.
-- **Schema version tracking**: `schema_version` table with `CHECK(id=1)` single-row constraint. Versions 1–15 tracked. Legacy databases detected via column existence heuristics and assigned an initial version. All migrations run in sequence on startup.
+- **Schema version tracking**: `schema_version` table with `CHECK(id=1)` single-row constraint. Versions and their migrations are listed under "Schema Migrations". Legacy databases detected via column existence heuristics and assigned an initial version. All migrations run in sequence on startup.
 - **Entity name normalization (v8)**: `entities.normalized_name` is the identity key (lowercased + NFC + separators stripped, produced by `normalize-name.ts`). `entities.name` preserves the original display form the user typed. All lookups and uniqueness constraints use `normalized_name`; tool output surfaces `name`. Partial unique index `idx_entities_normalized_active ON entities(normalized_name) WHERE superseded_at = ''` enforces one active identity per normalized key.
 - **Relations store normalized endpoints (v8)**: `relations.from_entity` and `relations.to_entity` hold the normalized identity keys — not display names — so lookups work regardless of which surface variant the caller used. `readGraph()` and `searchNodes()` translate endpoints back to display form via `LEFT JOIN entities ON ... COALESCE(e.name, r.from_entity)` so output always shows the user's original capitalization/separators. v6→v7 migration drops the FK clause from `relations.from_entity`/`to_entity` (the underlying `entities.name` UNIQUE constraint is now partial, and partial unique indexes don't qualify as FK targets in SQLite); integrity is enforced by the v8 migration's explicit orphan check and the tool-boundary normalization.
 - `project TEXT` nullable column on entities table — `NULL` means global (visible to all projects)
@@ -180,7 +180,7 @@ The server is split across these source files:
 - Cursor-based keyset pagination on `(updated_at DESC, id DESC)` — imports cursor utilities from `cursor.ts`
 - `openNodes` uses IN-clause chunking (CHUNK_SIZE=900) for consistency with other methods
 
-### `index.ts` (~1050 lines)
+### `index.ts`
 - Entry point: registers 23 MCP tools via `server.registerTool()`
 - **Prospective-memory tools (v1.7.0):** `set_prospective_trigger` (triggerText ≤1000, payload ≤5000, projectId), `check_prospective_triggers` (contextText ≤5000, threshold [0,1] optional — description interpolates the resolved `MEMORY_TRIGGER_THRESHOLD` default and teaches "call at session start / on project switch"; outputSchema declares `vectorSearchEnabled`), `list_prospective_triggers` (includeFired), `delete_prospective_triggers` (ids ≤100 — description names the deliberate hard-delete exception). `SourceRefInputSchema` (≤200) added to the three write tools; `sourceRef` declared (optional, absent-when-unset) in `ObservationSchema` + the entity_timeline observation schema.
 - `StoreConfig` type and `ensureMemoryFilePath()`: resolves the SQLite storage path from `MEMORY_FILE_PATH` env var (`storeType` is always `'sqlite'` since the v1.6.0 JSONL retirement)
