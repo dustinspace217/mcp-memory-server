@@ -278,7 +278,8 @@ export interface PaginatedKnowledgeGraph extends KnowledgeGraph {
 }
 
 /** Result ordering for searchNodes. 'recency' (default) = updated_at DESC with
- *  keyset pagination — the historical behavior, stable for hooks that page.
+ *  keyset pagination, stable for hooks that page; an entity whose name is exactly the
+ *  query comes first.
  *  'relevance' = weighted rank fusion of the LIKE / FTS(BM25) / vector candidate
  *  lists, top-k only (no cursor; rank is query-relative and mutation-unstable,
  *  so a keyset cursor over it would silently skip/duplicate). */

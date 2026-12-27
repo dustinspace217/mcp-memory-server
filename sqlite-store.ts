@@ -3478,8 +3478,9 @@ export class SqliteStore implements GraphStore {
     // "Dustin-Space". Try/catch handles queries that normalize to empty (e.g. pure separators)
     // — in that case we skip the normalized column (it can't match anything useful).
     let normalizedPattern: string | null = null;
+    let normalizedQuery: string | null = null;
     try {
-      const normalizedQuery = normalizeEntityName(query);
+      normalizedQuery = normalizeEntityName(query);
       normalizedPattern = `%${escapeLike(normalizedQuery)}%`;
     } catch {
       // Query is empty after normalization (e.g. all separators) — skip normalized_name match.
@@ -3538,9 +3539,21 @@ export class SqliteStore implements GraphStore {
     if (cursor) {
       conditions.push('(updated_at < ? OR (updated_at = ? AND id < ?))');
       params.push(cursor.u, cursor.u, cursor.i);
+      // The first page began with the entity that has this name (see nameFirst), so later
+      // pages leave it out. Repeated, it would take the place of a match not yet shown.
+      if (normalizedQuery !== null) {
+        conditions.push('normalized_name <> ?');
+        params.push(normalizedQuery);
+      }
     }
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
+
+    // The first page starts with the entity whose name is the query, if there is one. By
+    // date alone a project's own entity can stand behind a dozen others that mention it:
+    // "dishpipe" was 13th for its own name, just past the default page (2026-12-27).
+    const nameFirst = !cursor && normalizedQuery !== null;
+    if (nameFirst) params.push(normalizedQuery!);
 
     // When paginated, fetch limit+1 to detect next page; otherwise fetch all
     const limitClause = limit !== undefined ? `LIMIT ?` : '';
@@ -3559,7 +3572,7 @@ export class SqliteStore implements GraphStore {
         ${countColumn}
       FROM entities
       ${whereClause}
-      ORDER BY updated_at DESC, id DESC
+      ORDER BY ${nameFirst ? 'normalized_name = ? DESC, ' : ''}updated_at DESC, id DESC
       ${limitClause}
     `).all(...queryParams) as { name: string; entityType: string; project: string | null; updated_at: string; created_at: string; id: number; total_count?: number }[];
 
@@ -3577,7 +3590,11 @@ export class SqliteStore implements GraphStore {
     let nextCursor: string | null = null;
     if (hasMore && pageRows.length > 0) {
       const last = pageRows[pageRows.length - 1];
-      nextCursor = encodeCursor({ u: last.updated_at, i: last.id, n: last.name, q: fingerprint });
+      // A page of one can hold just the named entity, whose date says nothing about where
+      // the others begin. Then the next page starts at the top: every date sorts before '~'.
+      nextCursor = nameFirst && normalizeEntityName(last.name) === normalizedQuery
+        ? encodeCursor({ u: '~', i: 0, q: fingerprint })
+        : encodeCursor({ u: last.updated_at, i: last.id, n: last.name, q: fingerprint });
     }
 
     // Total count: when paginated, extract from the first row's total_count column

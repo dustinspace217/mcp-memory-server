@@ -468,6 +468,60 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		}
 	});
 
+	it('(h) puts the entity that the query names first, and paging still reaches every other one', async () => {
+		// "own-name" was updated longest ago; five newer entities mention it.
+		const names = ['Own-Name', ...Array.from({ length: 5 }, (_, i) => `mentions${i}`)];
+		const internals = store as unknown as { db: import('better-sqlite3').Database };
+		for (const [i, name] of names.entries()) {
+			await store.createEntities([{ name, entityType: 'note', observations: [i === 0 ? 'the thing itself' : `about own-name ${i}`] }]);
+			internals.db.prepare('UPDATE entities SET updated_at = ? WHERE name = ?').run(`2026-01-0${i + 1}T00:00:00.000Z`, name);
+		}
+		for (const limit of [1, 2, 4, 6, 12]) {
+			const seen: string[] = [];
+			let cursor: string | undefined;
+			for (let page = 0; page < 10; page++) {
+				const out = await searchNodes({ query: 'own-name', limit, ...(cursor ? { cursor } : {}) });
+				expect(out.entities.length, `limit ${limit}`).toBeLessThanOrEqual(limit);
+				expect(out.totalCount, `limit ${limit}`).toBe(6);
+				seen.push(...out.entities.map(e => e.name));
+				if (!out.nextCursor) break;
+				cursor = out.nextCursor;
+			}
+			expect(seen[0], `limit ${limit}`).toBe('Own-Name');
+			expect(seen, `limit ${limit}`).toEqual(['Own-Name', 'mentions4', 'mentions3', 'mentions2', 'mentions1', 'mentions0']);
+		}
+	});
+
+	it('(h) does not lose a semantic match to a named entity that was already shown', async () => {
+		await store.createEntities(['target', 'a', 'b'].map(name => ({ name, entityType: 'note', observations: [`${name} says target`] })));
+		await store.createEntities([{ name: 'by-meaning', entityType: 'note', observations: ['near'] }]);
+		(store as unknown as { db: import('better-sqlite3').Database }).db.exec("UPDATE entities SET updated_at = '2020-01-01T00:00:00.000Z' WHERE name = 'target'");
+		await useFakeVectors();
+		const first = await searchNodes({ query: 'target', limit: 2 });
+		const second = await searchNodes({ query: 'target', limit: 2, cursor: first.nextCursor! });
+		expect([...first.entities, ...second.entities].map(e => e.name).sort()).toEqual(['a', 'b', 'by-meaning', 'target']);
+	});
+
+	it('(h) pages one by one without repeats when no entity has that name', async () => {
+		await store.createEntities(['a', 'b', 'c'].map(name => ({ name, entityType: 'note', observations: ['needle'] })));
+		const seen: string[] = [];
+		let cursor: string | undefined;
+		for (let page = 0; page < 10; page++) {
+			const out = await searchNodes({ query: 'needle', limit: 1, ...(cursor ? { cursor } : {}) });
+			seen.push(...out.entities.map(e => e.name));
+			if (!out.nextCursor) break;
+			cursor = out.nextCursor;
+		}
+		expect(seen.sort()).toEqual(['a', 'b', 'c']);
+	});
+
+	it('(h) does not put a named entity first when a filter rules it out', async () => {
+		await store.createEntities([{ name: 'own-name', entityType: 'note', observations: ['x'] }], 'elsewhere');
+		await store.createEntities([{ name: 'm', entityType: 'note', observations: ['about own-name'] }], 'here');
+		expect((await searchNodes({ query: 'own-name', projectId: 'here', limit: 1 })).entities.map(e => e.name)).toEqual(['m']);
+		expect((await searchNodes({ query: 'own-name', memoryType: 'decision', limit: 1 })).entities).toEqual([]);
+	});
+
 	it('(h) finds a row that existed at a past date behind 150 nearer ones written since', async () => {
 		await store.createEntities([
 			{ name: 'since', entityType: 'note', observations: Array.from({ length: 150 }, (_, i) => `near ${i}`) },
