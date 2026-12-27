@@ -71,14 +71,16 @@ if [ ! -s "$EXCERPT" ]; then
 fi
 
 # Without Bash the agent cannot search a multi-megabyte JSONL file, so give it text.
-# If that fails, try the raw excerpt: check-save-run.py reports a fault when the
-# agent could not open it.
+# If that fails, give it the newest part of the raw excerpt, as much as the text would
+# be, in lines short enough for Read: an uncut one can have 30 MB, too much to read in
+# time. check-save-run.py reports a fault when the agent could not open it.
 READABLE="${EXCERPT%.jsonl}.txt"
-if SUMMARY=$(python3 "$HOOKS/condense-transcript.py" "$EXCERPT" "$READABLE" 2>&1); then
-    log "$SUMMARY"
+if CONDENSED=$(python3 "$HOOKS/condense-transcript.py" "$EXCERPT" "$READABLE" 2>&1); then
+    log "$CONDENSED"
 else
-    cp "$EXCERPT" "$READABLE" || { echo "save-agent-claude.sh: cannot write $READABLE"; exit 3; }
-    log "WARN: excerpt could not be made readable, the agent gets the raw file: $(tail -n 1 <<< "$SUMMARY")"
+    tail -c 400000 "$EXCERPT" | fold -w 1500 > "$READABLE" || { echo "save-agent-claude.sh: cannot write $READABLE"; exit 3; }
+    log "WARN: excerpt could not be made readable, the agent gets the raw file: $(tail -n 1 <<< "$CONDENSED")"
+    CONDENSED=""
 fi
 
 MEMORY_TOOLS="search_nodes open_nodes add_observations supersede_observations \
@@ -110,7 +112,7 @@ fi
 STREAM="${EXCERPT%.jsonl}.stream"
 # Runs on every exit, a TERM from `timeout` included. Only a KILL leaves the files.
 cleanup() {
-    rm -f "$STREAM"
+    rm -f "$STREAM" "$STREAM.gate"
     if [ -n "$OWN_WORK" ]; then
         rm -f "$OWN_WORK"/compact-*
         rmdir "$OWN_WORK" 2>/dev/null
@@ -133,8 +135,24 @@ PROMPT="${PROMPT//@@WORKDIR@@/"$WORK"}
 
 CURRENT TIME: $(date -u +'%Y-%m-%d %H:%M UTC'), which is $(date +'%Y-%m-%d %H:%M %Z (UTC%z)') local time."
 
+# The gate: a hook that holds back every save, and the end of the run, until the agent has
+# read all of the text it was given (see gate in check-save-run.py). The prompts asked for that
+# all along; half of the saves before a compaction stopped after a few pages.
+# It lets go after GATE_SECONDS: the callers stop this script after 300 or 420 seconds,
+# and reading takes 45 to 95. "test -r" first, because python3 itself exits 2 when it
+# cannot open a script, and 2 means "hold". A killed attempt leaves its count behind, and
+# a replay uses the same names.
+GATE_SECONDS=200
+rm -f "$STREAM.gate"
+GATE=$(jq -nc --arg c "$(printf 'test -r %q && python3 %q --gate %q %q %q' "$HOOKS/check-save-run.py" "$HOOKS/check-save-run.py" \
+        "$STREAM" "$READABLE" "$(($(date +%s) + GATE_SECONDS))")" \
+    '[{type: "command", command: $c, timeout: 30}] as $h
+     | {hooks: {PreToolUse: [{matcher: "Write|Edit|mcp__memory__(add|supersede|create|set|invalidate)_.*", hooks: $h}],
+                Stop: [{hooks: $h}]}}')
+
 export CLAUDE_LIFECYCLE_AGENT=1 ENABLE_TOOL_SEARCH=false
 claude -p \
+    --settings "$GATE" \
     --permission-mode dontAsk \
     --tools "$TOOLS" \
     --allowedTools "$ALLOW" \
@@ -161,3 +179,7 @@ if [ "$CHECK_RC" -ne 0 ]; then
     exit 4
 fi
 log "$(head -n 1 <<< "$SUMMARY")"
+# For pre-compact-agent.sh: no message was left out of the text, and all of it was read.
+if [[ "$CONDENSED" == INFO:* && "$SUMMARY" == INFO:* ]]; then
+    echo "COMPLETE"
+fi

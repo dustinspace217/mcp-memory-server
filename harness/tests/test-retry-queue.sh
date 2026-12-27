@@ -155,7 +155,8 @@ cat > "$SANDBOX/good-stream.sh" <<'GOODEOF'
 st="${2:-connected}"
 echo '{"type":"system","subtype":"init","mcp_servers":[{"name":"memory","status":"'"$st"'"}]}'
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"'"$1"'"}}]}}'
-echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"text"}]}}'
+n=$(wc -l < "$1" 2>/dev/null || echo 1)
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"text"}]},"tool_use_result":{"type":"text","file":{"filePath":"'"$1"'","startLine":1,"numLines":'"$n"',"totalLines":'"$((n+1))"'}}}'
 if [ "$st" = connected ]; then
     echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w","name":"mcp__memory__add_observations","input":{}}]}}'
     echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w","content":"ok"}]}}'
@@ -617,7 +618,7 @@ printf '{"transcript_path":"%s","cwd":"%s","session_id":"tsess32","trigger":"aut
 cp "$SANDBOX/precompact-prompt.md.orig" "$HOME/.claude/hooks/precompact-prompt.md"
 PJOB32=$(grep -l "tsess32-retry" "$MQ_ROOT"/jobs/*precompact-save*/prompt.txt 2>/dev/null | head -1 | xargs -r dirname)
 [ -n "$PJOB32" ] && sed -i 's/^NEXT_AFTER=.*/NEXT_AFTER=0/' "$PJOB32/meta"
-printf '#!/bin/bash\nbash "%s/good-stream.sh" excerpt.txt\nexit 0\n' "$SANDBOX" > "$SANDBOX/bin/claude"; chmod +x "$SANDBOX/bin/claude"
+printf '#!/bin/bash\nbash "%s/good-stream.sh" "%s/excerpt.txt"\nexit 0\n' "$SANDBOX" "$PJOB32" > "$SANDBOX/bin/claude"; chmod +x "$SANDBOX/bin/claude"
 bash "$WORKER"
 [ -n "$PJOB32" ] && [ ! -d "$PJOB32" ] && [ ! -d "$MQ_ROOT/failed/$(basename "$PJOB32")" ]
 check "TA-6: precompact replay with a >64 KiB prompt and a non-reading claude succeeds (no 141)" $?
@@ -691,6 +692,78 @@ MEMORY_STATUS=connected; snapshot_stub 0
 sed -i 's/^NEXT_AFTER=.*/NEXT_AFTER=0/' "$MQ_ROOT"/jobs/*/meta
 bash "$WORKER"
 [ -z "$(ls "$MQ_ROOT/jobs")" ] && [ -e "$MQ_ROOT/last-save/tsess40" ]; check "HL-02: once the server is back, both replays succeed" $?
+
+# Write-ahead before a compaction (2026-12-27): the replay job is on disk before claude
+# starts, so a shutdown or a cancelled compaction in the middle leaves something to redo.
+echo '{"type":"user","message":{"content":"line 60"}}' >> "$TRANSCRIPT"
+snapshot_stub 0 'ls "$MQ_ROOT"/jobs/*/prompt.txt > "$SNAPDIR/jobs-during.txt" 2>/dev/null'
+precompact tsess60 >/dev/null
+grep -q "precompact-save" "$SANDBOX/jobs-during.txt" && [ -z "$(ls "$MQ_ROOT/jobs")" ]
+check "WA: precompact: the job exists while claude runs and is gone after a success" $?
+# Killed in the middle: every process of the save gets TERM, as at a shutdown.
+snapshot_stub 0 'touch "$SNAPDIR/started"; sleep 20'; rm -f "$SANDBOX/started"
+export -f precompact; export TRANSCRIPT
+setsid bash -c 'precompact tsess61' >/dev/null 2>&1 & KPID=$!
+for _ in $(seq 100); do [ -e "$SANDBOX/started" ] && break; sleep 0.1; done
+pkill -TERM -s "$KPID"; wait "$KPID" 2>/dev/null   # the session, not the group: timeout makes a group of its own
+J61=$(echo "$MQ_ROOT"/jobs/*precompact-save*)
+[ -d "$J61" ] && [ "$(sed -n 's/^NEXT_AFTER=//p' "$J61/meta")" -gt "$(( $(date +%s) + 3600 ))" ]
+check "WA: precompact: killed by TERM, the job stays, and waits long enough for a second compaction" $?
+for _ in $(seq 50); do grep -q "killed by SIGTERM.*session=tsess61)" "$HLOG" && break; sleep 0.1; done   # its trap runs after its child is gone
+grep "session=tsess61)" "$HLOG" | grep -q "killed by SIGTERM.*replay job is queued"; check "WA: precompact: the log says that it will be redone" $?
+snapshot_stub 0; RUNS61=$(grep -c "^== run" "$SNAP"); sed -i 's/^NEXT_AFTER=.*/NEXT_AFTER=0/' "$J61/meta"; cp -r "$J61" "$SANDBOX/j61"
+bash "$WORKER"
+[ ! -d "$J61" ] && [ "$(grep -c "^== run" "$SNAP")" -eq $(( RUNS61 + 1 )) ]; check "WA: precompact: the killed save is redone" $?
+# A killed attempt leaves its gate count beside the excerpt; the next one must not inherit it.
+cp -r "$SANDBOX/j61" "$J61"; echo '[1, 0, 9]' > "$J61/excerpt.stream.gate"
+snapshot_stub 0 'ls "$MQ_ROOT"/jobs/*/excerpt.stream.gate > "$SNAPDIR/gate-during.txt" 2>/dev/null'
+bash "$WORKER"
+[ -e "$SANDBOX/gate-during.txt" ] && [ ! -s "$SANDBOX/gate-during.txt" ]; check "gate: a killed attempt's count is gone before the next run starts" $?
+# A second compaction that read every line of the job's text leaves nothing to redo.
+again() { # again RANGE: put the killed job back with this range, compact once more; is the job still there?
+    rm -rf "$J61"; cp -r "$SANDBOX/j61" "$J61"; sed -i 's/^NEXT_AFTER=.*/NEXT_AFTER=9999999999/' "$J61/meta"; echo "$1" > "$J61/range"
+    rm -f /tmp/claude/last-memory-save-tsess61.txt; precompact tsess61 >/dev/null; [ -d "$J61" ]
+}
+snapshot_stub 0; N61=$(wc -l < "$TRANSCRIPT")
+if again "1 $N61"; then false; else true; fi; check "WA: precompact: a later save of the same lines cancels the old job" $?
+again "1 $((N61 + 1))"; check "WA: precompact: not when the job reaches further" $?
+again "0 $N61"; check "WA: precompact: not when the job begins earlier" $?
+echo "someone-else-retry" > "$SANDBOX/j61/session"; again "1 $N61"; check "WA: precompact: not a job of another session" $?
+echo "tsess61-retry" > "$SANDBOX/j61/session"
+sed -i 's/"totalLines":.*$/"totalLines":999}}}'"'"'/' "$SANDBOX/good-stream.sh"; again "1 $N61"; check "WA: precompact: not when that save had not read everything" $?
+[ "$(ls "$MQ_ROOT/jobs" | wc -l)" -eq 1 ]; check "WA: precompact: but its own job is gone, or the save would be made twice" $?
+sed -i 's/"totalLines":999}}}/"totalLines":'"'"'"$((n+1))"'"'"'}}}/' "$SANDBOX/good-stream.sh"
+if again "1 $N61"; then false; else true; fi; check "WA: precompact: (the stand-in reads everything again)" $?
+cp "$TRANSCRIPT" "$SANDBOX/t.orig"; for i in $(seq 90); do printf '{"type":"user","message":{"content":"%s"}}\n' "$(head -c 7000 /dev/zero | tr '\0' 'm')"; done >> "$TRANSCRIPT"
+again "1 $N61"; check "WA: precompact: not when older messages did not fit into that save" $?
+cp "$SANDBOX/t.orig" "$TRANSCRIPT"; rm -rf "$J61"
+# A save is skipped only when next to nothing is new since the last one, however recent that is.
+snapshot_stub 0; precompact tsess62 >/dev/null; precompact tsess62 >/dev/null
+grep "session=tsess62)" "$HLOG" | grep -c "skip_saves=true" | grep -qx 1; check "debounce: a second compaction with nothing new skips the save" $?
+for i in $(seq 40); do echo '{"type":"user","message":{"content":"new"}}'; done >> "$TRANSCRIPT"
+precompact tsess62 >/dev/null
+grep "session=tsess62)" "$HLOG" | tail -4 | grep -q "skip_saves=false"; check "debounce: forty new lines are saved, though the last save was a moment ago" $?
+cp "$SANDBOX/t.orig" "$TRANSCRIPT"
+# Instructions of a cancelled compaction must not reach the next one.
+rm -f /tmp/claude/compact-instructions-tsess63*.txt
+snapshot_stub 0 'W=$(sed -n "s|.* \\(/var/tmp/claude-save-[A-Za-z0-9]*\\)/compact-instructions-.*|\\1|p" "$SNAPDIR/last-stdin.txt"); echo "STALE" > "$W/compact-instructions-tsess63.txt"; touch "$SNAPDIR/started"; sleep 20'; rm -f "$SANDBOX/started"
+setsid bash -c 'precompact tsess63' >/dev/null 2>&1 & KPID=$!
+for _ in $(seq 100); do [ -e "$SANDBOX/started" ] && break; sleep 0.1; done
+pkill -TERM -s "$KPID"; wait "$KPID" 2>/dev/null
+for _ in $(seq 50); do grep -q "killed by SIGTERM.*session=tsess63)" "$HLOG" && break; sleep 0.1; done; sleep 0.3
+[ -z "$(ls /tmp/claude/compact-instructions-tsess63*.txt 2>/dev/null)" ] && [ -z "$(ls -d /var/tmp/claude-save-* 2>/dev/null | xargs -r -I{} sh -c 'ls {} | grep tsess63')" ]; check "a cancelled compaction leaves no instructions behind" $?
+rm -rf "${MQ_ROOT:?}"/jobs/*precompact-save*
+snapshot_stub 0; precompact tsess64 >/dev/null
+
+# The gate is really passed, and a missing script cannot hold every save back.
+GATE60=$(grep -Fx -A1 -- --settings "$SANDBOX/args.txt" | sed -n 2p)
+CMD60=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' <<< "$GATE60")
+[ "$CMD60" = "$(jq -r '.hooks.Stop[0].hooks[0].command' <<< "$GATE60")" ] && grep -q "check-save-run.py --gate" <<< "$CMD60"; check "gate: one command, before each save and at the end" $?
+M60=$(jq -r '.hooks.PreToolUse[0].matcher' <<< "$GATE60")
+FREE60=$(for t in Write Edit mcp__memory__add_observations mcp__memory__supersede_observations mcp__memory__create_entities mcp__memory__create_relations mcp__memory__set_observation_metadata mcp__memory__invalidate_relations; do grep -Eqx "$M60" <<< "$t" || echo "$t"; done)
+[ -z "$FREE60" ]; check "gate: covers every tool that writes" $?
+if grep -Eqx "$M60" <<< "Read" || grep -Eqx "$M60" <<< "mcp__memory__search_nodes"; then false; else true; fi; check "gate: reading and searching stay free" $?
+bash -c "$(sed 's|check-save-run.py|no-such-script.py|g' <<< "$CMD60")" </dev/null >/dev/null 2>&1; [ $? -ne 2 ]; check "gate: a missing script holds nothing back" $?
 
 # HL-01: the agent writes in a private folder; the hook delivers from there.
 snapshot_stub 0 'W=$(sed -n "s|.* \\(/var/tmp/claude-save-[A-Za-z0-9]*\\)/compact-instructions-.*|\\1|p" "$SNAPDIR/last-stdin.txt"); echo "$W" > "$SNAPDIR/workdir.txt"; echo "KEEP-THIS" > "$W/compact-instructions-tsess42.txt"; echo "BRIEF" > "$W/compact-briefing-tsess42.md"'

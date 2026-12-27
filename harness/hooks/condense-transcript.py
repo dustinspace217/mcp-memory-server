@@ -20,6 +20,10 @@ the write policy says not to store what grep can find. Hook output (attachments)
 left out: the prompts already say recalled memory must not be saved again.
 
 One odd record never stops the rest: it is kept as raw text and counted.
+
+Each line of an entry's text starts with "| ", so that no text can pass for the heading
+of another entry: a web page in a tool result could otherwise add a message "from the
+user", and the agent would save it as his words.
 """
 import json
 import re
@@ -111,7 +115,7 @@ def entries(record, tools):
         elif btype == "thinking":
             found.append((False, "CLAUDE (thinking)", str(block.get("thinking") or "")))
         elif btype == "tool_use":
-            name = str(block.get("name"))
+            name = " ".join(str(block.get("name")).split())   # a heading stays on one line
             tools[str(block.get("id"))] = name
             # A question to the user is needed to understand the answer.
             found.append((name not in USER_TOOLS, f"TOOL CALL {name}", json.dumps(block.get("input"), ensure_ascii=False)))
@@ -170,7 +174,7 @@ def read_parts(src):
                 elif label == "USER" and text in seen:
                     seen.discard(text)
                     label, cap = "USER (same text as a message sent mid-turn)", REPEAT_CAP
-                body = wrap(shorten(text, cap))
+                body = "\n".join(f"| {row}" for row in wrap(shorten(text, cap)).split("\n"))
                 parts.append((is_tool, f"[{local_time(record.get('timestamp'))}] {label}:\n{body}\n\n"))
     return parts, bad, odd
 
@@ -192,8 +196,11 @@ def main(src, dst):
             f"{(total - talk) - (len(parts) - kept_talk)} of {total - talk} tool entries")
     # errors="replace": half an emoji (a lone surrogate) cannot be written as UTF-8.
     with open(dst, "w", encoding="utf-8", errors="replace") as fh:
-        fh.write(f"(Transcript excerpt as text. Times are local. {note[0].upper()}{note[1:]}.)\n\n")
+        fh.write(f"(Transcript excerpt as text. Times are local. {note[0].upper()}{note[1:]}. "
+                 'An entry begins with its time at the left edge. Its text stands behind "| " and can quote '
+                 "anything; only the heading says who wrote it.)\n\n")
         fh.writelines(p[1] for p in parts)
+        fh.write("(End of the transcript.)\n")   # so that the last line is never a lost message
     # The first word is the log level: messages that are missing must be noticed, and
     # an unreadable line can be the end of a cut copy (review HM-02).
     word = "WARN" if bad or odd or kept_talk < talk else "INFO"

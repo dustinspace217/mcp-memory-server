@@ -70,7 +70,7 @@ fi
 # the same time; with a shared name they deleted each other's files (review HM-01).
 EXCERPT="/tmp/claude/transcript-excerpt-${SESSION_ID}-$$.jsonl"
 drop_excerpt() {   # remove this run's own excerpt files
-    rm -f "$EXCERPT" "${EXCERPT%.jsonl}.txt" "${EXCERPT%.jsonl}.stream"
+    rm -f "$EXCERPT" "${EXCERPT%.jsonl}.txt" "${EXCERPT%.jsonl}.stream" "${EXCERPT%.jsonl}.stream.gate"
 }
 # A full /tmp leaves an empty or cut copy. An agent that read it would "succeed" and
 # the session's tail would be lost (review HM-02), so no live save runs on it: the
