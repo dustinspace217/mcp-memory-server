@@ -361,6 +361,43 @@ describe('Vector search integration', () => {
     expect(rel.rankingDegraded).toBeUndefined();
   });
 
+  it('searchNodes reports which observation the vector search matched, in both orders', async () => {
+    // Without this the trimming in result-budget.ts could not tell which row of a
+    // large entity answered the query when the two share no words.
+    await store.createEntities([
+      { name: 'mixed-notes', entityType: 'note', observations: ['Telescope mount alignment for astrophotography', 'Sourdough bread recipe'] },
+    ]);
+    await new Promise(r => setTimeout(r, 500)); // embeddings are written after the call returns
+    for (const orderBy of ['recency', 'relevance'] as const) {
+      const hits = new Map<string, number>();
+      await store.searchNodes('stargazing equipment', undefined, { limit: 10 }, undefined, undefined, orderBy, hits);
+      // Compared, not pinned to 0: the store is shared, so other tests' rows rank too.
+      const mount = hits.get('Telescope mount alignment for astrophotography');
+      expect(mount).toBeDefined();
+      expect(mount!).toBeLessThan(hits.get('Sourdough bread recipe') ?? Infinity);
+    }
+  });
+
+  it('recency search counts semantic matches toward the limit, closest first', async () => {
+    // Before, they were added on top: limit 5 returned as many as 17 entities.
+    await store.createEntities([
+      { name: 'cap-violin', entityType: 'note', observations: ['Tuning a violin with a new set of strings'] },
+      { name: 'cap-cello', entityType: 'note', observations: ['A cello bow needs rosin before a concert'] },
+      { name: 'cap-tax', entityType: 'note', observations: ['Quarterly tax filing deadline for small companies'] },
+    ]);
+    await new Promise(r => setTimeout(r, 500)); // embeddings are written after the call returns
+    // No text contains this phrase, so every result comes from the vector search.
+    const wide = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 40 });
+    expect(wide.entities.length).toBeGreaterThan(1); // positive control: there was something to cut
+    const one = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 1 });
+    expect(one.entities.map(e => e.name)).toEqual(['cap-violin']);
+    expect(one.totalCount).toBeGreaterThan(1); // the one left out is still counted
+
+    // A text match fills the page first, so no semantic match is added.
+    const text = await store.searchNodes('Quarterly tax', undefined, { limit: 1 });
+    expect(text.entities.map(e => e.name)).toEqual(['cap-tax']);
+  });
+
   it('find_precedents rerank: fusion runs, floor still gates, graph-favored order holds', async () => {
     // Scope note: PPR's rank CONTRIBUTION is pinned at unit level (exact power-
     // iteration values in pagerank.test.ts; fusion weights in rank-fusion tests).
@@ -1218,4 +1255,121 @@ describe('Vector search integration', () => {
     const fired = await store.checkProspectiveTriggers(ctx, 'thresh-proj');
     expect(fired.fired.map(f => f.id)).toContain(t.id);
   });
+
+  // Issue #96, trigger half: a DELETE filtered on vec_triggers' auxiliary column scans
+  // the whole table, so dropping N known ids must cost one DELETE per chunk, not one
+  // per id. Counting executions (instead of timing them) keeps these tests exact.
+  // Wraps the store's private db.prepare: every prepared DELETE on vec_triggers gets a
+  // counted run(). failWith, when given, makes that run() throw instead, to show what
+  // the surrounding transaction does on an error. Returns the count and an undo.
+  function countTriggerVecDeletes(failWith?: Error): { runs: () => number; restore: () => void } {
+    type Stmt = { run: (...args: unknown[]) => unknown };
+    const db = (store as unknown as { db: { prepare: (sql: string) => Stmt } }).db;
+    const realPrepare = db.prepare;
+    let runs = 0;
+    db.prepare = (sql: string) => {
+      const stmt = realPrepare.call(db, sql);
+      if (/DELETE FROM vec_triggers/.test(sql)) {
+        const realRun = stmt.run;
+        stmt.run = (...args: unknown[]) => {
+          runs++;
+          if (failWith) throw failWith;
+          return realRun.apply(stmt, args);
+        };
+      }
+      return stmt;
+    };
+    return { runs: () => runs, restore: () => { db.prepare = realPrepare; } };
+  }
+
+  // Creates n triggers with the same text in one project and waits until each has its
+  // write-time vector, so a later count sees only the deletes of the code under test.
+  async function embeddedTriggers(n: number, text: string, project: string): Promise<number[]> {
+    const ids: number[] = [];
+    for (let i = 0; i < n; i++) ids.push((await store.setProspectiveTrigger(text, `payload ${i}`, project)).id);
+    const deadline = Date.now() + 10_000;
+    for (const id of ids) {
+      while ((await vecTrigRowsFor(id)) < 1 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      expect(await vecTrigRowsFor(id)).toBe(1); // precondition: embedded
+    }
+    return ids;
+  }
+
+  it('deleting many triggers drops their vectors with one DELETE per 900-id chunk (#96)', async () => {
+    const [first, last, bystander] = await embeddedTriggers(3, 'batch delete probe: the dome shutter sticks', 'batch-del-proj');
+    // 1000 ids = two chunks, with a real id in each, so a first-chunk-only delete fails.
+    const unknown = Array.from({ length: 998 }, (_, i) => 5_000_000 + i);
+    const counter = countTriggerVecDeletes();
+    try {
+      // Only the two real triggers count: unknown ids contribute 0.
+      expect(await store.deleteProspectiveTriggers([first, ...unknown, last])).toBe(2);
+      expect(counter.runs()).toBe(2);
+    } finally {
+      counter.restore();
+      await store.deleteProspectiveTriggers([bystander]);
+    }
+    expect(await vecTrigRowsFor(first)).toBe(0);
+    expect(await vecTrigRowsFor(last)).toBe(0);
+  }, 30_000);
+
+  it('firing several triggers at once drops their vectors with one DELETE (#96)', async () => {
+    const text = 'batch fire probe: the filter wheel jams on hydrogen alpha';
+    const ids = await embeddedTriggers(3, text, 'batch-fire-proj');
+    // Same text in another project: a KNN hit that must neither fire nor lose its vector.
+    const [other] = await embeddedTriggers(1, text, 'batch-fire-other');
+    const counter = countTriggerVecDeletes();
+    try {
+      const { fired } = await store.checkProspectiveTriggers(text, 'batch-fire-proj');
+      expect(fired.map(f => f.id).sort((a, b) => a - b)).toEqual(ids);
+      expect(counter.runs()).toBe(1);
+      for (const id of ids) expect(await vecTrigRowsFor(id)).toBe(0);
+      expect(await vecTrigRowsFor(other)).toBe(1);
+    } finally {
+      counter.restore();
+      await store.deleteProspectiveTriggers([...ids, other]);
+    }
+  }, 30_000);
+
+  it('the trigger sweep clears a batch with one DELETE before inserting (#96)', async () => {
+    const ids = await embeddedTriggers(3, 'batch sweep probe: the guide star drifts west', 'batch-sweep-proj');
+    try {
+      const Database = (await import('better-sqlite3')).default;
+      const sqliteVec = await import('sqlite-vec');
+      const db = new Database(storePath);
+      try {
+        sqliteVec.load(db);
+        for (const id of ids) db.prepare('DELETE FROM vec_triggers WHERE trigger_id = ?').run(String(id));
+      } finally { db.close(); }
+      const counter = countTriggerVecDeletes();
+      try {
+        await (store as unknown as { runEmbeddingSweep: () => Promise<void> }).runEmbeddingSweep();
+        expect(counter.runs()).toBe(1);
+      } finally { counter.restore(); }
+      for (const id of ids) expect(await vecTrigRowsFor(id)).toBe(1); // re-embedded, once each
+    } finally {
+      await store.deleteProspectiveTriggers(ids);
+    }
+  }, 30_000);
+
+  // The vector drop runs after the row changes, in the same transaction. If it fails,
+  // the caller must see the error and nothing may have changed: a trigger marked fired
+  // without being reported would be lost, since it never fires again.
+  it('a failed trigger-vector delete rolls back the whole delete or fire (#96)', async () => {
+    const text = 'batch rollback probe: the mount loses its park position';
+    const ids = await embeddedTriggers(2, text, 'batch-rollback-proj');
+    const counter = countTriggerVecDeletes(new Error('injected vec failure'));
+    try {
+      await expect(store.deleteProspectiveTriggers(ids)).rejects.toThrow('injected vec failure');
+      await expect(store.checkProspectiveTriggers(text, 'batch-rollback-proj')).rejects.toThrow('injected vec failure');
+    } finally { counter.restore(); }
+    try {
+      const pending = await store.listProspectiveTriggers('batch-rollback-proj');
+      expect(pending.map(p => p.id).filter(id => ids.includes(id))).toEqual(ids); // still there, still pending
+      for (const id of ids) expect(await vecTrigRowsFor(id)).toBe(1);
+    } finally {
+      await store.deleteProspectiveTriggers(ids);
+    }
+  }, 30_000);
 });

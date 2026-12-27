@@ -263,11 +263,11 @@ export interface PaginationParams {
  */
 export interface PaginatedKnowledgeGraph extends KnowledgeGraph {
   nextCursor: string | null;  // null = no more pages
-  totalCount: number;         // Total matching entities (may vary between pages if data mutates)
-  /** Present (non-empty) only when orderBy:'relevance' ran but one of its candidate
-   *  lists was LOST to an error or transient unavailability — 'fts' when the BM25
-   *  query failed, 'vector' when the KNN list failed or the embedding model was
-   *  still loading / had failed. Degradation changes result MEMBERSHIP (FTS-only
+  totalCount: number;         // Total matching entities (may vary between pages if data mutates). For a search it includes entities found by meaning that did not fit the page; the cursor does not reach those
+  /** Present (non-empty) only when a search lost one of its candidate lists to an
+   *  error or unavailability — 'fts' when the BM25 query failed (relevance order only,
+   *  the one that uses it), 'vector' when the KNN list failed, the embedding model was
+   *  still loading / had failed, or the vector extension did not load (both orders). Degradation changes result MEMBERSHIP (FTS-only
    *  diacritic matches and vector-only semantic matches exist in no other list),
    *  so per goal A it must surface to the caller, not just stderr. Deliberately
    *  NOT set when vector search is configured off (MEMORY_VECTOR_SEARCH=off):
@@ -278,7 +278,8 @@ export interface PaginatedKnowledgeGraph extends KnowledgeGraph {
 }
 
 /** Result ordering for searchNodes. 'recency' (default) = updated_at DESC with
- *  keyset pagination — the historical behavior, stable for hooks that page.
+ *  keyset pagination, stable for hooks that page; an entity whose name is exactly the
+ *  query comes first.
  *  'relevance' = weighted rank fusion of the LIKE / FTS(BM25) / vector candidate
  *  lists, top-k only (no cursor; rank is query-relative and mutation-unstable,
  *  so a keyset cursor over it would silently skip/duplicate). */
@@ -591,8 +592,12 @@ export interface GraphStore {
    *  @param asOf - Optional ISO 8601 UTC timestamp for point-in-time queries
    *  @param memoryType - Optional filter: only return entities with at least one observation of this type (e.g., 'procedure', 'decision')
    *  @param orderBy - 'recency' (default, historical behavior) or 'relevance' (RRF over
-   *    LIKE/FTS/vector lists, top-k, no cursor). Incompatible with cursor and asOf — throws. */
-  searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy): Promise<Readonly<PaginatedKnowledgeGraph>>;
+   *    LIKE/FTS/vector lists, top-k, no cursor). Incompatible with cursor and asOf — throws.
+   *  @param semanticHits - Optional empty map the store fills with the observation texts the
+   *    vector search matched (content → rank, 0 = closest). An out-parameter rather than a result
+   *    field, so the result every other caller sees is unchanged. Passing it also attaches
+   *    `summary` to the returned observations that have one. */
+  searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy, semanticHits?: Map<string, number>): Promise<Readonly<PaginatedKnowledgeGraph>>;
   /** Retrieves specific entities by exact name match plus connected relations.
    *  Non-existent names are silently skipped. Use this instead of readGraph when you
    *  need full relation context for a known set of entities.

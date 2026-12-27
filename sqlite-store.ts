@@ -67,6 +67,27 @@ import { CORE_RELATION_TYPES, relationTypeKey, RELATION_VOCAB_FIXES } from './re
 import { personalizedPageRank, PPR_ALPHA } from './pagerank.js';
 
 /**
+ * How many of the nearest observations a search by meaning reads. It does not depend
+ * on the limit, because the limit says how much to show, not how hard to look: when it
+ * set both, limit 1 read two rows and reported everything else as not found, and the
+ * search_nodes handler, which asks again with a smaller limit when an answer is too
+ * large, would have lost entities it had already found.
+ *
+ * More with a filter, because project, memoryType and asOf are applied after the vector
+ * index has answered, so rows they discard use up places. A match behind 200 nearer rows
+ * of other projects is still missed; that is why totalCount is described as a minimum.
+ *
+ * Not 200 everywhere: relevance order fuses this list with the text matches, and with
+ * the longer list 4 of 131 entities searched by their exact name fell out of the first
+ * twelve, against none with 80 (copy of the live database, 2026-12-27).
+ *
+ * @param filtered - True when a project, memoryType or asOf filter will discard some rows
+ */
+function nearestRowsToRead(filtered: boolean): number {
+  return filtered ? 200 : 80;
+}
+
+/**
  * Checks if a file exists at the given path.
  * Only treats ENOENT (file not found) as "doesn't exist."
  * Permission errors (EACCES), I/O errors (EIO), etc. propagate so they
@@ -148,6 +169,8 @@ export class SqliteStore implements GraphStore {
 
   /** Whether the vec_observations virtual table exists (sqlite-vec loaded successfully). */
   private vecTableExists = false;
+  /** Set by init() when vector search is switched off by configuration; see vectorSearchExpected. */
+  private vectorSearchOff = false;
 
   /** Set to true when SIGTERM/SIGINT received. Tells the embedding sweep to stop. */
   private shuttingDown = false;
@@ -1395,6 +1418,7 @@ export class SqliteStore implements GraphStore {
     // If loading fails (platform incompatibility, missing binary), degrade gracefully
     // to LIKE-only search. The MEMORY_VECTOR_SEARCH env var can disable this entirely.
     if (process.env.MEMORY_VECTOR_SEARCH === 'off') {
+      this.vectorSearchOff = true;
       console.error('Vector search disabled via MEMORY_VECTOR_SEARCH=off');
     } else {
       try {
@@ -1889,6 +1913,26 @@ export class SqliteStore implements GraphStore {
   }
 
   /**
+   * Removes the vectors of several prospective triggers. Receives trigger ids (an id
+   * without a vector is fine); returns nothing. Called INSIDE the caller's transaction
+   * by the trigger sweep, by firing and by hard delete, which each pass all their ids
+   * in one call: a DELETE filtered on the vec0 auxiliary column scans the whole table,
+   * so this costs one scan per 900-id chunk instead of one per id (issue #96).
+   *
+   * Unlike deleteVectorsFor this THROWS on failure, so the caller's transaction rolls
+   * back. In the sweep, carrying on would insert a second vector beside the old one;
+   * when firing or deleting, it would commit half of the operation.
+   */
+  private dropTriggerVectors(triggerIds: number[]): void {
+    if (!this.vecTableExists) return; // vectors off: there is no vec_triggers table
+    for (let i = 0; i < triggerIds.length; i += CHUNK_SIZE) {
+      const chunk = triggerIds.slice(i, i + CHUNK_SIZE).map(id => String(id));
+      const placeholders = chunk.map(() => '?').join(', ');
+      this.db.prepare(`DELETE FROM vec_triggers WHERE trigger_id IN (${placeholders})`).run(...chunk);
+    }
+  }
+
+  /**
    * vec_triggers analogue of syncEmbedding — keeps a prospective trigger's
    * embedding in sync. Never throws (best-effort, mirrors syncEmbedding).
    * 'upsert' embeds trigger_text as a PASSAGE (stored side) and inserts;
@@ -2123,7 +2167,6 @@ export class SqliteStore implements GraphStore {
       );
 
       if (results.length > 0 && this.db) {
-        const del = this.db.prepare('DELETE FROM vec_triggers WHERE trigger_id = ?');
         const insert = this.db.prepare('INSERT INTO vec_triggers (embedding, trigger_id) VALUES (?, ?)');
         // Same guard as the observation sweep: a trigger fired or deleted while its
         // batch was being embedded must not get a vector back. The read-first loop
@@ -2133,9 +2176,9 @@ export class SqliteStore implements GraphStore {
         try {
           let inserted = 0;
           const txn = this.db.transaction(() => {
-            for (const { id, embedding } of results) {
-              if (!isPending.get(id)) continue;
-              del.run(String(id));
+            const pending = results.filter(r => isPending.get(r.id));
+            this.dropTriggerVectors(pending.map(r => r.id));
+            for (const { id, embedding } of pending) {
               insert.run(
                 Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength),
                 String(id)
@@ -3034,9 +3077,11 @@ export class SqliteStore implements GraphStore {
    * @param entityRows - Array of { id, name, entityType, project, updated_at, created_at } —
    *                     id is REQUIRED so we can group observations unambiguously
    * @param asOf - Optional ISO 8601 UTC timestamp for point-in-time observation filtering
+   * @param withSummary - Attach `summary` to observations that have one. Off by default because
+   *                      open_nodes and read_graph return these objects and declare no such field
    * @returns Entity array with observations attached, in the same order as the input rows
    */
-  private buildEntities(entityRows: { id: number; name: string; entityType: string; project: string | null; updated_at: string; created_at: string }[], asOf?: string): Entity[] {
+  private buildEntities(entityRows: { id: number; name: string; entityType: string; project: string | null; updated_at: string; created_at: string }[], asOf?: string, withSummary = false): Entity[] {
     if (entityRows.length === 0) return [];
 
     const ids = entityRows.map(e => e.id);
@@ -3053,12 +3098,12 @@ export class SqliteStore implements GraphStore {
       const obsRows = this.db.prepare(`
         SELECT o.entity_id AS entityId, o.content, o.created_at AS createdAt,
                o.importance, o.context_layer, o.memory_type, o.source_instance,
-               o.valid_from, o.valid_until, o.source_ref
+               o.valid_from, o.valid_until, o.source_ref, o.summary
         FROM observations o
         WHERE o.entity_id IN (${placeholders}) AND ${obsFilter.clause}
       `).all(...chunk, ...obsFilter.params) as { entityId: number; content: string; createdAt: string;
         importance: number; context_layer: string | null; memory_type: string | null; source_instance: string;
-        valid_from: string; valid_until: string; source_ref: string }[];
+        valid_from: string; valid_until: string; source_ref: string; summary: string | null }[];
 
       for (const o of obsRows) {
         if (!obsMap.has(o.entityId)) obsMap.set(o.entityId, []);
@@ -3075,6 +3120,7 @@ export class SqliteStore implements GraphStore {
           ...(o.valid_until ? { validUntil: o.valid_until } : {}),
           // Provenance (v18): same absent-when-'' convention as valid time.
           ...(o.source_ref ? { sourceRef: o.source_ref } : {}),
+          ...(withSummary && o.summary !== null ? { summary: o.summary } : {}),
         });
       }
     }
@@ -3379,7 +3425,7 @@ export class SqliteStore implements GraphStore {
    * @param pagination - Optional cursor and limit for paginated results; omit for all results
    * @returns PaginatedKnowledgeGraph with matching entities, relations, nextCursor, and totalCount
    */
-  async searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy): Promise<PaginatedKnowledgeGraph> {
+  async searchNodes(query: string, projectId?: string, pagination?: PaginationParams, asOf?: string, memoryType?: string, orderBy?: SearchOrderBy, semanticHits?: Map<string, number>): Promise<PaginatedKnowledgeGraph> {
     // Relevance mode is top-k only: rank is query-relative and shifts under
     // mutation, so a keyset cursor over it would silently skip or duplicate
     // results; and the FTS index holds only current content, so historical
@@ -3432,8 +3478,9 @@ export class SqliteStore implements GraphStore {
     // "Dustin-Space". Try/catch handles queries that normalize to empty (e.g. pure separators)
     // — in that case we skip the normalized column (it can't match anything useful).
     let normalizedPattern: string | null = null;
+    let normalizedQuery: string | null = null;
     try {
-      const normalizedQuery = normalizeEntityName(query);
+      normalizedQuery = normalizeEntityName(query);
       normalizedPattern = `%${escapeLike(normalizedQuery)}%`;
     } catch {
       // Query is empty after normalization (e.g. all separators) — skip normalized_name match.
@@ -3478,11 +3525,9 @@ export class SqliteStore implements GraphStore {
     // ── Relevance mode: fuse LIKE / FTS / vector candidate lists, return top-k ──
     // Branches here (after the CTE is assembled, before the recency outer query)
     // so both modes share ONE definition of "what matches" — the matched_ids CTE
-    // with its project/memoryType/temporal filters. The recency path below is
-    // untouched: existing callers (SessionStart hooks, paginating consumers) see
-    // byte-identical behavior when orderBy is omitted.
+    // with its project/memoryType/temporal filters.
     if (orderBy === 'relevance') {
-      return this.searchNodesRanked(cteSql, cteParams, query, normalizedProject, memoryType, clampLimit(pagination?.limit));
+      return this.searchNodesRanked(cteSql, cteParams, query, normalizedProject, memoryType, clampLimit(pagination?.limit), semanticHits);
     }
 
     // Build WHERE conditions for the outer query on the entities table.
@@ -3494,9 +3539,21 @@ export class SqliteStore implements GraphStore {
     if (cursor) {
       conditions.push('(updated_at < ? OR (updated_at = ? AND id < ?))');
       params.push(cursor.u, cursor.u, cursor.i);
+      // The first page began with the entity that has this name (see nameFirst), so later
+      // pages leave it out. Repeated, it would take the place of a match not yet shown.
+      if (normalizedQuery !== null) {
+        conditions.push('normalized_name <> ?');
+        params.push(normalizedQuery);
+      }
     }
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
+
+    // The first page starts with the entity whose name is the query, if there is one. By
+    // date alone a project's own entity can stand behind a dozen others that mention it:
+    // "dishpipe" was 13th for its own name, just past the default page (2026-12-27).
+    const nameFirst = !cursor && normalizedQuery !== null;
+    if (nameFirst) params.push(normalizedQuery!);
 
     // When paginated, fetch limit+1 to detect next page; otherwise fetch all
     const limitClause = limit !== undefined ? `LIMIT ?` : '';
@@ -3515,7 +3572,7 @@ export class SqliteStore implements GraphStore {
         ${countColumn}
       FROM entities
       ${whereClause}
-      ORDER BY updated_at DESC, id DESC
+      ORDER BY ${nameFirst ? 'normalized_name = ? DESC, ' : ''}updated_at DESC, id DESC
       ${limitClause}
     `).all(...queryParams) as { name: string; entityType: string; project: string | null; updated_at: string; created_at: string; id: number; total_count?: number }[];
 
@@ -3533,40 +3590,39 @@ export class SqliteStore implements GraphStore {
     let nextCursor: string | null = null;
     if (hasMore && pageRows.length > 0) {
       const last = pageRows[pageRows.length - 1];
-      nextCursor = encodeCursor({ u: last.updated_at, i: last.id, n: last.name, q: fingerprint });
+      // A page of one can hold just the named entity, whose date says nothing about where
+      // the others begin. Then the next page starts at the top: every date sorts before '~'.
+      nextCursor = nameFirst && normalizeEntityName(last.name) === normalizedQuery
+        ? encodeCursor({ u: '~', i: 0, q: fingerprint })
+        : encodeCursor({ u: last.updated_at, i: last.id, n: last.name, q: fingerprint });
     }
 
     // Total count: when paginated, extract from the first row's total_count column
     // (embedded via the CTE scalar subquery). When unpaginated, use array length.
     // If no rows matched, total_count is absent so fall back to 0.
-    // totalCount starts from the LIKE query count. It may be adjusted upward
-    // after vector search adds supplementary entities that LIKE missed.
+    // totalCount starts from the LIKE query count. The entities only the vector
+    // search found are added below, including those the page has no room for.
     let totalCount = isPaginated
       ? (pageRows.length > 0 ? pageRows[0].total_count! : 0)
       : pageRows.length;
 
     // Build full Entity objects with observations (asOf controls temporal filtering)
-    const entities = this.buildEntities(pageRows, asOf);
+    const entities = this.buildEntities(pageRows, asOf, semanticHits !== undefined);
 
     // --- Vector search: find additional entities LIKE missed ---
     // If the embedding model is ready, run a KNN search for semantically
     // similar observations. Merge results with LIKE results by entity ID.
-    // Vector results appear as supplementary matches appended to the page.
+    // Vector results fill whatever part of the page LIKE left free.
+    // Assumed lost until it has run to the end, so that no way of failing is missed.
+    let vectorLost = this.vectorSearchExpected();
     if (this.vecTableExists && this.embeddingPipeline.state.status === 'ready') {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
         if (queryEmbedding) {
-          // Request more KNN results than the page limit to account for
-          // duplicates and multiple observations per entity. When memoryType is
-          // set, use a larger k because the post-retrieval filter may discard most
-          // results (e.g., 3 "decision" observations among 1000 total — a sparse
-          // type would be drowned out in the global top-80).
-          const baseK = (limit ?? 40) * 2;
-          const knnK = Math.min(memoryType ? Math.max(baseK, 200) : baseK, 500);
           const knnRows = this.db.prepare(`
             SELECT observation_id, distance
             FROM vec_observations
-            WHERE embedding MATCH ? AND k = ${knnK}
+            WHERE embedding MATCH ? AND k = ${nearestRowsToRead(Boolean(memoryType || normalizedProject || asOf))}
           `).all(
             Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength),
           ) as { observation_id: string; distance: number }[];
@@ -3575,7 +3631,7 @@ export class SqliteStore implements GraphStore {
             // Map KNN observation IDs (stored as TEXT) to entity IDs,
             // filtering for active observations + project scope
             const obsIds = knnRows.map(r => parseInt(r.observation_id, 10));
-            const vecEntityIds = new Set<number>();
+            const obsToEntity = new Map<number, number>();
 
             // Temporal filters for the KNN result hydration. With asOf undefined,
             // both filters reduce to `superseded_at = ''` (current state). With
@@ -3590,7 +3646,7 @@ export class SqliteStore implements GraphStore {
               const placeholders = chunk.map(() => '?').join(',');
               // Param order matches textual SQL order: chunk IN clause → obsFilter → entFilter → optional project.
               let vecSql = `
-                SELECT DISTINCT e.id FROM observations o
+                SELECT o.id AS obsId, e.id AS entId, o.content FROM observations o
                 JOIN entities e ON o.entity_id = e.id
                 WHERE o.id IN (${placeholders})
                   AND ${knnObsFilter.clause}
@@ -3612,8 +3668,18 @@ export class SqliteStore implements GraphStore {
                 vecSql += ' AND (e.project = ? OR e.project IS NULL)';
                 vecParams.push(normalizedProject);
               }
-              const rows = this.db.prepare(vecSql).all(...vecParams) as { id: number }[];
-              for (const r of rows) vecEntityIds.add(r.id);
+              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number; content: string }[];
+              for (const r of rows) {
+                obsToEntity.set(r.obsId, r.entId);
+                semanticHits?.set(r.content, obsIds.indexOf(r.obsId));
+              }
+            }
+            // obsIds is closest-first and a Set keeps insertion order, so the
+            // entities end up ordered by their closest observation.
+            const vecEntityIds = new Set<number>();
+            for (const id of obsIds) {
+              const entId = obsToEntity.get(id);
+              if (entId !== undefined) vecEntityIds.add(entId);
             }
 
             // Filter out entities that LIKE already matches (on ANY page, not just current).
@@ -3625,7 +3691,15 @@ export class SqliteStore implements GraphStore {
                     .map(r => r.id)
                 )
               : new Set(pageRows.map(r => r.id));
-            const newIds = [...vecEntityIds].filter(id => !allLikeIds.has(id));
+            // Semantic matches count toward the limit: they take only the places the
+            // text matches left free, closest first. Added on top, as before
+            // 2026-12-24, they let a limit of 5 return as many as 17 entities.
+            const room = limit === undefined ? Infinity : limit - pageRows.length;
+            const vecOnlyIds = [...vecEntityIds].filter(id => !allLikeIds.has(id));
+            const newIds = vecOnlyIds.slice(0, room);
+            // Counted before the cut, as relevance mode does: they are not reachable
+            // through the cursor, so the total is the only sign that they exist.
+            totalCount += vecOnlyIds.length;
 
             if (newIds.length > 0) {
               // Fetch and build the vector-only entities. Temporal filter is
@@ -3639,23 +3713,17 @@ export class SqliteStore implements GraphStore {
                 FROM entities WHERE id IN (${ph}) AND ${hydrateFilter.clause}
                 ORDER BY updated_at DESC, id DESC
               `).all(...newIds, ...hydrateFilter.params) as { name: string; entityType: string; project: string | null; updated_at: string; created_at: string; id: number }[];
-              const vecEntities = this.buildEntities(newRows, asOf);
+              const vecEntities = this.buildEntities(newRows, asOf, semanticHits !== undefined);
               entities.push(...vecEntities);
             }
           }
+          vectorLost = false;
         }
       } catch (err: unknown) {
         // Vector search failed -- LIKE results are already in entities, just continue
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`Vector search augmentation failed: ${msg}`);
       }
-    }
-
-    // Adjust totalCount upward to account for vector-supplementary entities
-    // that weren't found by the LIKE query. This ensures totalCount >= entities.length,
-    // which is the safe direction for "should I fetch more?" decisions.
-    if (entities.length > totalCount) {
-      totalCount = entities.length;
     }
 
     // Relations: include vector-supplementary entities in the lookup set.
@@ -3686,14 +3754,25 @@ export class SqliteStore implements GraphStore {
     // Project-scoped searches still exclude cross-project edges, filtered
     // against the PROJECT-WIDE entity set (the scoped-read contract).
     const allRelations = this.getConnectedRelations(allEntityNamesList, asOf);
+    const lost: Pick<PaginatedKnowledgeGraph, 'rankingDegraded'> = vectorLost ? { rankingDegraded: ['vector'] } : {};
     if (normalizedProject) {
       const scopeSet = this.projectEntityNameSet(normalizedProject, asOf);
       const filteredRelations = allRelations.filter(r =>
         scopeSet.has(r.from) && scopeSet.has(r.to)
       );
-      return { entities, relations: filteredRelations, nextCursor, totalCount };
+      return { entities, relations: filteredRelations, nextCursor, totalCount, ...lost };
     }
-    return { entities, relations: allRelations, nextCursor, totalCount };
+    return { entities, relations: allRelations, nextCursor, totalCount, ...lost };
+  }
+
+  /**
+   * Whether a search should have semantic matches, so that their absence is a fault
+   * the caller must hear about: the model is loading or has failed, or the vector
+   * extension did not load. False only when MEMORY_VECTOR_SEARCH=off, because a
+   * chosen setting is not a fault.
+   */
+  private vectorSearchExpected(): boolean {
+    return !this.vectorSearchOff;
   }
 
   /**
@@ -3733,6 +3812,7 @@ export class SqliteStore implements GraphStore {
     normalizedProject: string | undefined,
     memoryType: string | undefined,
     limit: number,
+    semanticHits?: Map<string, number>,
   ): Promise<PaginatedKnowledgeGraph> {
     // List 1 — LIKE candidates from the shared CTE, recency-ordered (no cursor,
     // no LIMIT: the fused union IS the honest totalCount, and the corpus is
@@ -3803,17 +3883,16 @@ export class SqliteStore implements GraphStore {
     // walking knnRows best-first and keeping first-seen entity ids ranks each
     // entity by its single best-matching observation.
     let vecIds: number[] = [];
-    const vecStatus = this.embeddingPipeline.state.status;
-    if (this.vecTableExists && vecStatus === 'ready') {
+    // Assumed lost until it has run to the end, as in the recency path.
+    let vectorLost = this.vectorSearchExpected();
+    if (this.vecTableExists && this.embeddingPipeline.state.status === 'ready') {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
         if (queryEmbedding) {
-          const baseK = limit * 2;
-          const knnK = Math.min(memoryType ? Math.max(baseK, 200) : baseK, 500);
           const knnRows = this.db.prepare(`
             SELECT observation_id, distance
             FROM vec_observations
-            WHERE embedding MATCH ? AND k = ${knnK}
+            WHERE embedding MATCH ? AND k = ${nearestRowsToRead(Boolean(memoryType || normalizedProject))}
           `).all(
             Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength),
           ) as { observation_id: string; distance: number }[];
@@ -3826,7 +3905,7 @@ export class SqliteStore implements GraphStore {
               const chunk = obsIds.slice(i, i + CHUNK_SIZE);
               const placeholders = chunk.map(() => '?').join(',');
               let vecSql = `
-                SELECT o.id AS obsId, e.id AS entId FROM observations o
+                SELECT o.id AS obsId, e.id AS entId, o.content FROM observations o
                 JOIN entities e ON o.entity_id = e.id AND e.superseded_at = ''
                 WHERE o.id IN (${placeholders}) AND o.superseded_at = ''
               `;
@@ -3839,8 +3918,11 @@ export class SqliteStore implements GraphStore {
                 vecSql += ' AND (e.project = ? OR e.project IS NULL)';
                 vecParams.push(normalizedProject);
               }
-              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number }[];
-              for (const r of rows) obsToEntity.set(r.obsId, r.entId);
+              const rows = this.db.prepare(vecSql).all(...vecParams) as { obsId: number; entId: number; content: string }[];
+              for (const r of rows) {
+                obsToEntity.set(r.obsId, r.entId);
+                semanticHits?.set(r.content, obsIds.indexOf(r.obsId));
+              }
             }
             // knnRows is already distance-ordered; first-seen = best per entity.
             const seen = new Set<number>();
@@ -3852,21 +3934,14 @@ export class SqliteStore implements GraphStore {
               }
             }
           }
+          vectorLost = false;
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`Vector candidate list failed (degrading to LIKE+FTS): ${msg}`);
-        degraded.push('vector');
       }
-    } else if (vecStatus !== 'unavailable') {
-      // 'loading' (model still downloading/initializing), 'failed' (circuit
-      // breaker tripped), or a missing vec table with vectors nominally on:
-      // the semantic list SHOULD exist and doesn't — transient degradation the
-      // caller deserves to see. 'unavailable' (MEMORY_VECTOR_SEARCH=off) is
-      // deliberately NOT flagged: chosen configuration is not degradation, and
-      // chronic flag noise would train callers to ignore the flag.
-      degraded.push('vector');
     }
+    if (vectorLost) degraded.push('vector');
 
     // List 4 — ACT-R activation rerank over the candidate UNION (Phase B).
     // LOAD-BEARING CONSTRAINT: activation NEVER nominates — it is computed only
@@ -3935,7 +4010,7 @@ export class SqliteStore implements GraphStore {
       const row = rowById.get(id);
       return row ? [row] : [];
     });
-    const entities = this.buildEntities(orderedRows, undefined);
+    const entities = this.buildEntities(orderedRows, undefined, semanticHits !== undefined);
 
     // Touch last_accessed_at — targeted search expresses intent, same as the
     // recency path. (Relevance mode never has asOf; the guard rejected it.)
@@ -5262,7 +5337,6 @@ export class SqliteStore implements GraphStore {
        FROM prospective_triggers WHERE id = ? AND fired_at = ''${scopeClause}`
     );
     const markFired = this.db.prepare(`UPDATE prospective_triggers SET fired_at = ? WHERE id = ? AND fired_at = ''`);
-    const dropVec = this.db.prepare(`DELETE FROM vec_triggers WHERE trigger_id = ?`);
 
     // Every gate that can be decided by reading runs OUTSIDE the transaction, so a
     // check that would fire nothing (the common case, run at every session start)
@@ -5298,7 +5372,6 @@ export class SqliteStore implements GraphStore {
         if (!row) continue;   // already fired, out of scope, or gone
         const res = markFired.run(now, id);
         if (res.changes === 0) continue;   // lost a race to another checker — skip
-        dropVec.run(String(id));
         fired.push({
           id: row.id,
           triggerText: row.trigger_text,
@@ -5310,6 +5383,8 @@ export class SqliteStore implements GraphStore {
           similarity: Math.round(similarity * 1000) / 1000,
         });
       }
+      // Only what this call marked fired: a trigger skipped above keeps its vector.
+      this.dropTriggerVectors(fired.map(f => f.id));
     });
     fireTxn.immediate();
 
@@ -5353,17 +5428,15 @@ export class SqliteStore implements GraphStore {
   async deleteProspectiveTriggers(ids: number[]): Promise<number> {
     if (ids.length === 0) return 0;
     const delTrigger = this.db.prepare('DELETE FROM prospective_triggers WHERE id = ?');
-    // Only prepare the vec delete when the table exists (vectors off → no table).
-    const delVec = this.vecTableExists ? this.db.prepare('DELETE FROM vec_triggers WHERE trigger_id = ?') : null;
     let deleted = 0;
     const txn = this.db.transaction(() => {
       for (const id of ids) {
         const res = delTrigger.run(id);
         deleted += res.changes;
-        // Drop the vec row unconditionally (idempotent even if the trigger was
-        // already gone or already fired — keeps vec_triggers consistent).
-        if (delVec) delVec.run(String(id));
       }
+      // Drop the vec rows of ALL ids unconditionally (idempotent even if a trigger
+      // was already gone or already fired — keeps vec_triggers consistent).
+      this.dropTriggerVectors(ids);
     });
     txn();
     return deleted;

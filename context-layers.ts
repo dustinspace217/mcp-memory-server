@@ -38,6 +38,17 @@ export interface UnfeaturedL1 {
 }
 
 /**
+ * The short form of one observation: its stored summary, or the first
+ * AUTO_HINT_CHARS characters of its text. Shared by the L1 index and by
+ * search_nodes (result-budget.ts), so both shorten a row the same way.
+ */
+export function observationHint(content: string, summary: string | null | undefined): string {
+  if (summary != null || content.length <= AUTO_HINT_CHARS) return summary ?? content;
+  // slice counts UTF-16 units, so it can cut an emoji in half; drop a leading half left at the end.
+  return content.slice(0, AUTO_HINT_CHARS).replace(/[\uD800-\uDBFF]$/, '') + '...';
+}
+
+/**
  * Builds the L1 index tier from the observations that didn't fit the featured
  * budget: groups them by entity (first-seen order — which is max-importance
  * order, since input rows are importance-DESC), builds each entity's compact
@@ -64,12 +75,7 @@ export function buildL1Index(unfeatured: UnfeaturedL1[]): L1IndexEntry[] {
       byEntity.set(obs.entityName, group);
     }
     group.count += 1;
-    const hint = obs.summary ?? (
-      obs.content.length > AUTO_HINT_CHARS
-        ? obs.content.slice(0, AUTO_HINT_CHARS) + '...'
-        : obs.content
-    );
-    group.hints.push(hint);
+    group.hints.push(observationHint(obs.content, obs.summary));
   }
 
   const entries: L1IndexEntry[] = [];
