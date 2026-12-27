@@ -101,7 +101,7 @@ Add to your MCP server configuration:
 | `set_observation_metadata` | Update importance, context layer, memory type, valid-time, and/or summary on existing observations in-place | `updates[]` (entityName, content, importance?, contextLayer?, memoryType?, validFrom?, validUntil?, summary?) |
 | `read_graph` | Read the knowledge graph (paginated, sorted by most recently updated) | `projectId?`, `asOf?`, `cursor?`, `limit?` |
 | `search_nodes` | Search entities by name, type, or observation content. LIKE + semantic vector search; optional relevance ranking. Shows up to three observations per entity in full, hints and counts for the rest | `query`, `projectId?`, `memoryType?`, `orderBy?`, `asOf?`, `cursor?`, `limit?` |
-| `open_nodes` | Retrieve specific entities by name with full relations | `names[]`, `projectId?`, `asOf?` |
+| `open_nodes` | Read specific entities by name, newest observations first, in pages of about 36,000 characters | `names[]`, `cursor?`, `projectId?`, `asOf?` |
 | `check_duplicates` | Pre-write semantic duplicate check — embeds candidates and reports similar existing observations without writing | `candidates[]` (entityName, content) |
 | `get_connected_context` | Bounded multi-hop graph traversal from a seed entity. Structure-only, with directed-cycle detection | `seedEntity`, `maxHops?`, `direction?`, `maxNodes?`, `relationTypes?`, `projectId?`, `asOf?` |
 | `find_precedents` | Similarity-ranked observation retrieval — the most semantically similar prior observations to a query, scored | `query`, `projectId?`, `memoryType?`, `limit?`, `minSimilarity?` |

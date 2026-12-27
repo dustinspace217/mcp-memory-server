@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { shapeSearchResult, rankObservations } from '../result-budget.js';
+import { shapeSearchResult, shapeOpenedNodes, rankObservations } from '../result-budget.js';
 import type { Entity, Observation, PaginatedKnowledgeGraph } from '../types.js';
 
 const NO_HITS = new Map<string, number>();
@@ -258,5 +258,152 @@ describe('shapeSearchResult', () => {
 		const few = shapeSearchResult(page([entity('a', filler(3, 'a'))], relations.slice(0, 5)), 'q', undefined, NO_HITS, 10_000);
 		expect(few.relations).toHaveLength(5);
 		expect(few).not.toHaveProperty('relationsOmitted');
+	});
+});
+
+describe('shapeOpenedNodes', () => {
+	const graph = (entities: Entity[], relations: PaginatedKnowledgeGraph['relations'] = []) => ({ entities, relations });
+	/** Opens one entity page by page and returns what each page showed. Bounded, so a cursor that never ends fails. */
+	const readAll = (e: Entity, budget: number) => {
+		const pages: string[][] = [];
+		let cursor: string | undefined;
+		for (let i = 0; i < 100; i++) {
+			const out = shapeOpenedNodes(graph([e]), cursor, budget);
+			expect(JSON.stringify(out).length).toBeLessThanOrEqual(budget);
+			pages.push(out.entities[0].observations.map(o => o.content));
+			cursor = out.entities[0].nextCursor;
+			if (!cursor) return pages;
+		}
+		throw new Error('the cursor never ended');
+	};
+
+	it('returns a small entity whole, newest first, without extra fields', () => {
+		const out = shapeOpenedNodes(graph([entity('e', [obs('old', 1), obs('new', 9), obs('mid', 5)])]));
+		expect(out.entities[0].observations.map(o => o.content)).toEqual(['new', 'mid', 'old']);
+		expect(out.entities[0]).not.toHaveProperty('observationCount');
+		expect(out.entities[0]).not.toHaveProperty('nextCursor');
+		expect(out).not.toHaveProperty('relationsOmitted');
+	});
+
+	it('pages through a large entity so that every observation is shown exactly once', () => {
+		// 28 dates for 200 rows, so many share a date and pages end in the middle of one.
+		const rows = filler(200, 'r');
+		const pages = readAll(entity('big', rows), 5_000);
+		expect(pages.length).toBeGreaterThan(5);
+		expect(pages.every(p => p.length > 0)).toBe(true);
+		const seen = pages.flat();
+		expect(seen).toHaveLength(200);
+		expect(new Set(seen)).toEqual(new Set(rows.map(r => r.content)));
+		const first = shapeOpenedNodes(graph([entity('big', rows)]), undefined, 5_000).entities[0];
+		expect(first.observationCount).toBe(200);
+		expect(first.observations[0].createdAt).toBe('2026-01-28T00:00:00.000Z');
+	});
+
+	it('continues at the right place after rows were replaced in between', () => {
+		// The weekly cleanup retires rows it has read and writes newer ones in their place.
+		const rows = filler(60, 'r');
+		const first = shapeOpenedNodes(graph([entity('e', rows)]), undefined, 5_000).entities[0];
+		const read = new Set(first.observations.map(o => o.content));
+		const changed = [...rows.filter(r => !read.has(r.content)), obs('replacement', 28)];
+		const seen: string[] = [];
+		let cursor = first.nextCursor;
+		for (let i = 0; i < 100 && cursor; i++) {
+			const page = shapeOpenedNodes(graph([entity('e', changed)]), cursor, 5_000).entities[0];
+			seen.push(...page.observations.map(o => o.content));
+			cursor = page.nextCursor;
+		}
+		for (const r of rows.filter(r => !read.has(r.content))) expect(seen).toContain(r.content);
+	});
+
+	it('shows a row that is larger than the budget instead of ending before it', () => {
+		const rows = [obs('new', 9), obs('y'.repeat(9_000), 5), obs('old', 1)];
+		const e = entity('e', rows);
+		const seen: string[] = [];
+		let cursor: string | undefined;
+		for (let i = 0; i < 10; i++) {
+			const page = shapeOpenedNodes(graph([e]), cursor, 5_000).entities[0];
+			seen.push(...page.observations.map(o => o.content));
+			cursor = page.nextCursor;
+			if (!cursor) break;
+		}
+		expect(seen).toEqual(rows.map(r => r.content));
+	});
+
+	it('shares the space between several entities and says which are not complete', () => {
+		const out = shapeOpenedNodes(graph([entity('big', filler(100, 'b')), entity('small', [obs('one', 1)])]), undefined, 5_000);
+		expect(out.entities[1].observations.map(o => o.content)).toEqual(['one']);
+		expect(out.entities[1]).not.toHaveProperty('nextCursor');
+		expect(out.entities[0].observations.length).toBeGreaterThan(5);
+		expect(out.entities[0].nextCursor).toBeDefined();
+	});
+
+	it('gives a cursor to an entity whose first row did not fit, so that no cursor always means done', () => {
+		const many = Array.from({ length: 12 }, (_, i) => entity(`e${i}`, [obs(`${i} ${'x'.repeat(900)}`, 1)]));
+		const out = shapeOpenedNodes(graph(many), undefined, 8_000);
+		const empty = out.entities.filter(e => e.observations.length === 0);
+		expect(empty.length).toBeGreaterThan(0);
+		for (const e of out.entities) expect(e.nextCursor === undefined, e.name).toBe(e.observations.length === 1);
+		const i = many.findIndex(e => e.name === empty[0].name);
+		expect(shapeOpenedNodes(graph([many[i]]), empty[0].nextCursor, 8_000).entities[0].observations).toHaveLength(1);
+	});
+
+	it('pages through dates in any form that old data may hold', () => {
+		const odd = ['2026-01-01T00:00:00+00:00', '01/02/2026', '', '2026-01-03'];
+		const rows = odd.flatMap(createdAt => Array.from({ length: 10 }, (_, i) => ({ ...obs(`${createdAt} ${i} ${'x'.repeat(190)}`), createdAt })));
+		const e = entity('e', rows);
+		let cursor: string | undefined;
+		const seen: string[] = [];
+		for (let i = 0; i < 40; i++) {
+			const page = shapeOpenedNodes(graph([e]), cursor, 3_000).entities[0];
+			seen.push(...page.observations.map(o => o.content));
+			cursor = page.nextCursor;
+			if (!cursor) break;
+			expect(cursor.length).toBeLessThanOrEqual(100); // the tool accepts no longer one
+		}
+		expect(seen).toHaveLength(40);
+		expect(new Set(seen).size).toBe(40);
+	});
+
+	it('refuses the cursor of another entity instead of skipping its newer rows', () => {
+		const { nextCursor } = shapeOpenedNodes(graph([entity('one', filler(60, 'a'))]), undefined, 5_000).entities[0];
+		expect(() => shapeOpenedNodes(graph([entity('two', filler(60, 'b'))]), nextCursor, 5_000)).toThrow(/another entity/);
+		// The mark alone is not a cursor either: it would read as "after every row".
+		expect(() => shapeOpenedNodes(graph([entity('one', filler(60, 'a'))]), nextCursor!.slice(-6), 5_000)).toThrow();
+	});
+
+	it('refuses a cursor when the date asked about has changed', () => {
+		// Without this, leaving asOf out on page two would mix a past state with today's.
+		const e = entity('one', filler(60, 'a'));
+		const { nextCursor } = shapeOpenedNodes(graph([e]), undefined, 5_000, '2026-01-01T00:00:00Z').entities[0];
+		expect(() => shapeOpenedNodes(graph([e]), nextCursor, 5_000)).toThrow(/asOf/);
+		expect(shapeOpenedNodes(graph([e]), nextCursor, 5_000, '2026-01-01T00:00:00Z').entities[0].observations.length).toBeGreaterThan(0);
+	});
+
+	it('says so when the names alone fill the answer', () => {
+		const many = Array.from({ length: 40 }, (_, i) => entity(`${i} ${'n'.repeat(200)}`, [obs('one', 1)]));
+		expect(() => shapeOpenedNodes(graph(many), undefined, 5_000)).toThrow(/fewer/);
+		// Entities without observations need no room for a count or a cursor.
+		const bare = Array.from({ length: 18 }, (_, i) => entity(`${i} ${'n'.repeat(170)}`, []));
+		expect(shapeOpenedNodes(graph(bare), undefined, 5_000).entities).toHaveLength(18);
+	});
+
+	it('puts rows without a date last and can page past them', () => {
+		const undated = Array.from({ length: 40 }, (_, i) => ({ ...obs(`u${i} ${'x'.repeat(190)}`), createdAt: 'unknown' }));
+		const pages = readAll(entity('e', [...undated, obs('dated', 1)]), 5_000);
+		expect(pages[0][0]).toBe('dated');
+		expect(new Set(pages.flat()).size).toBe(41);
+	});
+
+	it('trims relations past their share, and leaves them out of later pages', () => {
+		const relations = Array.from({ length: 200 }, (_, i) => ({
+			from: 'e', to: `b${i}`, relationType: 'relates_to', createdAt: 'c', supersededAt: '',
+		})) as PaginatedKnowledgeGraph['relations'];
+		const e = entity('e', filler(100, 'r'));
+		const first = shapeOpenedNodes(graph([e], relations), undefined, 10_000);
+		expect(first.relations.length).toBeGreaterThan(5);
+		expect(first.relations.length + first.relationsOmitted!).toBe(200);
+		const second = shapeOpenedNodes(graph([e], relations), first.entities[0].nextCursor, 10_000);
+		expect(second.relations).toEqual([]);
+		expect(second.relationsOmitted).toBe(200);
 	});
 });

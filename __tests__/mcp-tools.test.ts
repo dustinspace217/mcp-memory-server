@@ -135,6 +135,7 @@ const ReadGraphInputSchema = z.object({
 const OpenNodesInputSchema = z.object({
 	names: z.array(z.string().min(1).max(500)).max(100)
 		.describe("An array of entity names to retrieve"),
+	cursor: z.string().max(100).optional(),
 	projectId: ProjectIdSchema,
 	asOf: AsOfSchema,
 });

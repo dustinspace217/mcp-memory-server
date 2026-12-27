@@ -51,7 +51,7 @@ Read `/tmp/claude/memory-stale-flags.json`. Verify:
 
 For each flagged entity (highest drift first), and then for all other entities in the project:
 
-1. Open the entity with `mcp__memory__open_nodes`
+1. Open the entity with `mcp__memory__open_nodes` (a large one comes in pages: open it again by itself with its `nextCursor` until there is none)
 2. Read the cited file (or relevant section if large)
 3. Apply three passes to each observation:
 
