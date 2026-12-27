@@ -17,6 +17,7 @@ import { migrateJsonToJsonl } from './jsonl-reader.js';
 import { RELATION_TYPE_GUIDANCE } from './relation-types.js';
 import { SqliteStore } from './sqlite-store.js';
 import { normalizeEntityName } from './normalize-name.js';
+import { SEARCH_RESULT_CHAR_BUDGET, shapeSearchResult, type ShapedSearchResult } from './result-budget.js';
 // Cosine gates are model-geometry-coupled and env-overridable (see embedding.ts);
 // the tool schemas quote/default from the resolved values so the advertised
 // numbers can never drift from the enforced ones.
@@ -317,12 +318,29 @@ const PaginatedOutputSchema = {
   // contract — a caller can only know to look for a signal the schema names.
   // (Verified 2026-07-04: the SDK does NOT strip undeclared structuredContent
   // keys — an earlier version of this comment claimed key-stripping semantics.)
-  rankingDegraded: z.array(z.enum(['fts', 'vector'])).optional().describe("Present (non-empty) only when orderBy:'relevance' ran but a candidate signal was LOST this call: 'fts' = the BM25 full-text list failed; 'vector' = the semantic KNN list failed or the embedding model was still loading. Degraded runs can MISS results a healthy run would return (treat as partial). Not set when vector search is configured off."),
+  rankingDegraded: z.array(z.enum(['fts', 'vector'])).optional().describe("Present only when part of the search did not run this time: 'vector' = the search by meaning failed or its model was still loading; 'fts' = the full-text search failed (relevance order only). The answer can then MISS entities that exist, so repeat the search before concluding that something is not recorded. Not set when vector search is configured off."),
+};
+
+// search_nodes output: the paginated shape plus the fields shapeSearchResult adds
+// for observations and relations it does not return in full. They are declared
+// because the advertised schema does not allow undeclared keys.
+const SearchOutputSchema = {
+  ...PaginatedOutputSchema,
+  entities: z.array(EntityOutputSchema.extend({
+    observations: z.array(ObservationSchema).describe("At most three observations in full, the ones matching the query first"),
+    observationCount: z.number().optional().describe("How many active observations the entity has. Present only when some are not shown in full."),
+    unshownHints: z.array(z.string()).optional().describe("One line each for up to ten of the observations not shown in full, those that matched the query first, then the newest: 'date [memoryType] opening words', with '(until date)' if it has an end date and 'summary:' if the words are a stored summary. A hint is not the observation: never pass one as oldContent or contents to a tool that changes memory; read the full text first."),
+    unshownMatches: z.number().optional().describe("How many of the observations not shown in full matched the query (by text, by meaning or by the requested memoryType), whether hinted or only counted. Present only when there are some."),
+    unshownCounts: z.record(z.number()).optional().describe("How many further observations are neither shown nor hinted, by memoryType"),
+  })),
+  relations: z.array(RelationOutputSchema).describe("Relations touching a returned entity, SUPERSEDES first; some are left out when relationsOmitted is present. The partner endpoint may not be in this response: it is a name. With projectId, cross-project relations are excluded."),
+  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. open_nodes returns every relation of an entity."),
+  totalCount: z.number().describe("Matching entities found, returned or not. When it is larger than what you received and nextCursor is null, the rest did not fit: raise the limit, use more specific words, or in relevance order switch to the default order and its cursor. It is a minimum: the search by meaning reads only the nearest observations, so an equal number does not prove that nothing else exists. With asOf, observations replaced since that date are found only by exact text, not by meaning: try single words, or entity_timeline for one entity."),
 };
 
 const server = new McpServer({
   name: "memory-server",
-  version: "1.7.0",
+  version: "1.8.0",
 });
 
 /**
@@ -557,28 +575,47 @@ server.registerTool(
   "search_nodes",
   {
     title: "Search Nodes",
-    description: "Search for nodes in the knowledge graph. Default order is most-recently-updated, paginated (use the returned nextCursor for subsequent pages; omit cursor for the first page). Pass orderBy:'relevance' to get the BEST-MATCHING entities instead — a rank fusion of substring, full-text (BM25), and semantic-vector matches, top-k only (no cursor, no asOf). Prefer relevance when hunting for the right memory by topic; prefer recency (default) when scanning what changed lately or when paginating. Relations: every relation TOUCHING a returned entity is included (the partner may not be in this result — it's a name; open_nodes it for content). With projectId, cross-project relations are excluded (filtered against the whole project + global set).",
+    description: "Search for nodes in the knowledge graph. Default order is most-recently-updated, paginated (use the returned nextCursor for subsequent pages; omit cursor for the first page). Pass orderBy:'relevance' to get the BEST-MATCHING entities instead — a rank fusion of substring, full-text (BM25), and semantic-vector matches, top-k only (no cursor, no asOf). Prefer relevance when hunting for the right memory by topic; prefer recency (default) when scanning what changed lately or when paginating. Each entity shows at most three observations in full (matches first), one-line hints for ten others (again matches first, then newest), and counts by memoryType for the rest; unshownMatches says how many matches are not in full. The whole result has a size budget, so a smaller limit shows more of each entity. To read an observation that is only hinted, search for the hint's opening words with limit 1; for one that is only counted, search with more specific words. open_nodes returns everything about an entity, but for one with hundreds of observations the answer is too large to be shown. Relations: every relation TOUCHING a returned entity is included, unless relationsOmitted says some were trimmed (the partner may not be in this result — it's a name; open_nodes it for content). With projectId, cross-project relations are excluded (filtered against the whole project + global set).",
     inputSchema: {
       query: z.string().min(1).max(5000).describe("The search query to match against entity names, types, and observation content"),
       projectId: ProjectIdSchema,
       cursor: z.string().max(10000).optional().describe("Opaque cursor from a previous response for fetching the next page. Omit for first page. Not compatible with orderBy:'relevance'."),
-      limit: z.number().int().min(1).max(100).optional().default(40).describe("Max entities per page (default 40, max 100)"),
+      // 12, not 40 as in read_graph: at 40 the size budget is spread so thin that most
+      // entities show no observation in full.
+      limit: z.number().int().min(1).max(100).optional().default(12).describe("Max entities per page (default 12, max 100). A higher limit finds more entities but shows less of each."),
       asOf: z.string().datetime({ offset: false }).optional().describe("ISO 8601 UTC timestamp (Z suffix only — no offsets). Returns graph state as it was at this moment. Omit for current state. When paginating, you MUST re-pass the same asOf on every page request — the cursor fingerprint encodes the temporal context, and a mismatched (or missing) asOf on a follow-up page will be rejected with InvalidCursorError. Not compatible with orderBy:'relevance'."),
-      memoryType: z.string().min(1).max(50).optional().describe("Filter results to entities that have at least one observation with this memory_type (e.g., 'decision', 'procedure', 'preference'). Omit to search all types."),
+      memoryType: z.string().min(1).max(50).optional().describe("Return only entities where an observation of this memory_type (e.g., 'decision', 'procedure', 'preference') matches the query, or whose name or type matches it and that have such an observation. Omit to search all types."),
       orderBy: z.enum(['recency', 'relevance']).optional().describe("'recency' (default): updated_at DESC with cursor pagination — the historical behavior. 'relevance': fused ranking (substring + BM25 + vector), returns the top `limit` results with nextCursor always null; rejects cursor and asOf."),
     },
-    outputSchema: PaginatedOutputSchema,
+    outputSchema: SearchOutputSchema,
   },
   async ({ query, projectId, cursor, limit, asOf, memoryType, orderBy }) => {
     // Cross-field validation (cursor/asOf vs orderBy:'relevance') happens in the
     // store's guard, not here: registerTool takes a per-field ZodRawShape, which
     // has no cross-field refinement hook. The store throws a caller-readable error.
-    const result = await store.searchNodes(query, normalizeProjectId(projectId), { cursor, limit }, asOf, memoryType, orderBy);
+    // `limit` bounds entities, not size, so how much of each entity to show is decided
+    // here rather than in the store: the store's own callers still get every observation.
+    let result: ShapedSearchResult;
+    let size = limit;
+    for (;;) {
+      const semanticHits = new Map<string, number>();
+      const found = await store.searchNodes(query, normalizeProjectId(projectId), { cursor, limit: size }, asOf, memoryType, orderBy, semanticHits);
+      result = shapeSearchResult(found, query, memoryType, semanticHits);
+      const length = JSON.stringify(result).length;
+      if (length <= SEARCH_RESULT_CHAR_BUDGET || result.entities.length <= 1) break;
+      // Only a page of very many entities with long names gets here: their names alone
+      // are over the budget. A shorter page is asked for, rather than cut here, so that
+      // the store builds a cursor that continues after the last entity returned.
+      // The page shrinks every time, because length is greater than the budget.
+      size = Math.max(1, Math.floor(result.entities.length * SEARCH_RESULT_CHAR_BUDGET / length));
+    }
     // When memoryType is set but no results found, add a hint — a typo in
     // memoryType silently returns empty and is indistinguishable from "no
     // entities of this type." The hint lists known types so the caller can
     // spot the mismatch.
-    let text = JSON.stringify(result, null, 2);
+    // Not indented, unlike the other tools: indentation made this copy 14 to 20%
+    // larger than the compact one, which is the one held to the budget.
+    let text = JSON.stringify(result);
     if (memoryType && result.entities.length === 0 && !KNOWN_MEMORY_TYPES.includes(memoryType)) {
       text += `\n\nNote: no results for memoryType '${memoryType}'. Known types: ${KNOWN_MEMORY_TYPES.join(', ')}.`;
     }

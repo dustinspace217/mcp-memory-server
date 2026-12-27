@@ -361,6 +361,43 @@ describe('Vector search integration', () => {
     expect(rel.rankingDegraded).toBeUndefined();
   });
 
+  it('searchNodes reports which observation the vector search matched, in both orders', async () => {
+    // Without this the trimming in result-budget.ts could not tell which row of a
+    // large entity answered the query when the two share no words.
+    await store.createEntities([
+      { name: 'mixed-notes', entityType: 'note', observations: ['Telescope mount alignment for astrophotography', 'Sourdough bread recipe'] },
+    ]);
+    await new Promise(r => setTimeout(r, 500)); // embeddings are written after the call returns
+    for (const orderBy of ['recency', 'relevance'] as const) {
+      const hits = new Map<string, number>();
+      await store.searchNodes('stargazing equipment', undefined, { limit: 10 }, undefined, undefined, orderBy, hits);
+      // Compared, not pinned to 0: the store is shared, so other tests' rows rank too.
+      const mount = hits.get('Telescope mount alignment for astrophotography');
+      expect(mount).toBeDefined();
+      expect(mount!).toBeLessThan(hits.get('Sourdough bread recipe') ?? Infinity);
+    }
+  });
+
+  it('recency search counts semantic matches toward the limit, closest first', async () => {
+    // Before, they were added on top: limit 5 returned as many as 17 entities.
+    await store.createEntities([
+      { name: 'cap-violin', entityType: 'note', observations: ['Tuning a violin with a new set of strings'] },
+      { name: 'cap-cello', entityType: 'note', observations: ['A cello bow needs rosin before a concert'] },
+      { name: 'cap-tax', entityType: 'note', observations: ['Quarterly tax filing deadline for small companies'] },
+    ]);
+    await new Promise(r => setTimeout(r, 500)); // embeddings are written after the call returns
+    // No text contains this phrase, so every result comes from the vector search.
+    const wide = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 40 });
+    expect(wide.entities.length).toBeGreaterThan(1); // positive control: there was something to cut
+    const one = await store.searchNodes('replace strings on my fiddle', undefined, { limit: 1 });
+    expect(one.entities.map(e => e.name)).toEqual(['cap-violin']);
+    expect(one.totalCount).toBeGreaterThan(1); // the one left out is still counted
+
+    // A text match fills the page first, so no semantic match is added.
+    const text = await store.searchNodes('Quarterly tax', undefined, { limit: 1 });
+    expect(text.entities.map(e => e.name)).toEqual(['cap-tax']);
+  });
+
   it('find_precedents rerank: fusion runs, floor still gates, graph-favored order holds', async () => {
     // Scope note: PPR's rank CONTRIBUTION is pinned at unit level (exact power-
     // iteration values in pagerank.test.ts; fusion weights in rank-fusion tests).
