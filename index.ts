@@ -17,7 +17,7 @@ import { migrateJsonToJsonl } from './jsonl-reader.js';
 import { RELATION_TYPE_GUIDANCE } from './relation-types.js';
 import { SqliteStore } from './sqlite-store.js';
 import { normalizeEntityName } from './normalize-name.js';
-import { SEARCH_RESULT_CHAR_BUDGET, shapeSearchResult, type ShapedSearchResult } from './result-budget.js';
+import { OPEN_CURSOR_PATTERN, SEARCH_RESULT_CHAR_BUDGET, shapeOpenedNodes, shapeSearchResult, type ShapedSearchResult } from './result-budget.js';
 // Cosine gates are model-geometry-coupled and env-overridable (see embedding.ts);
 // the tool schemas quote/default from the resolved values so the advertised
 // numbers can never drift from the enforced ones.
@@ -334,13 +334,13 @@ const SearchOutputSchema = {
     unshownCounts: z.record(z.number()).optional().describe("How many further observations are neither shown nor hinted, by memoryType"),
   })),
   relations: z.array(RelationOutputSchema).describe("Relations touching a returned entity, SUPERSEDES first; some are left out when relationsOmitted is present. The partner endpoint may not be in this response: it is a name. With projectId, cross-project relations are excluded."),
-  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. open_nodes without a projectId returns every relation of an entity."),
+  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. get_connected_context with maxHops 1 lists the ones of a single entity."),
   totalCount: z.number().describe("Matching entities found, returned or not. When it is larger than what you received over all pages and nextCursor is null, the rest did not fit: raise the limit, use more specific words, or in relevance order switch to the default order and its cursor. It is a minimum: the search by meaning reads only the nearest observations, so an equal number does not prove that nothing else exists. With asOf, observations replaced since that date are found only by exact text, not by meaning: try single words, or entity_timeline for one entity."),
 };
 
 const server = new McpServer({
   name: "memory-server",
-  version: "1.8.0",
+  version: "1.8.1",
 });
 
 /**
@@ -575,7 +575,7 @@ server.registerTool(
   "search_nodes",
   {
     title: "Search Nodes",
-    description: "Search for nodes in the knowledge graph. Default order is most-recently-updated, paginated (use the returned nextCursor for subsequent pages; omit cursor for the first page); an entity whose name is exactly the query comes first. Pass orderBy:'relevance' to get the BEST-MATCHING entities instead — a rank fusion of substring, full-text (BM25), and semantic-vector matches, top-k only (no cursor, no asOf). Prefer relevance when hunting for the right memory by topic; prefer recency (default) when scanning what changed lately or when paginating. Each entity shows at most three observations in full (matches first, or the newest when the query is only the entity's name), one-line hints for ten others (in the same order), and counts by memoryType for the rest; unshownMatches says how many matches are not in full. The whole result has a size budget, so a smaller limit shows more of each entity. To read an observation that is only hinted, search for the hint's opening words, going past the entity's own name, with limit 1 and check that the answer is the row you meant; a hint marked 'summary:' may not contain the row's own words, so search for its subject. For one that is only counted, search with more specific words. open_nodes returns everything about an entity, but for one with hundreds of observations the answer is too large to be shown. Relations: every relation TOUCHING a returned entity is included, unless relationsOmitted says some were trimmed (the partner may not be in this result — it's a name; open_nodes it for content). With projectId, cross-project relations are excluded (filtered against the whole project + global set).",
+    description: "Search for nodes in the knowledge graph. Default order is most-recently-updated, paginated (use the returned nextCursor for subsequent pages; omit cursor for the first page); an entity whose name is exactly the query comes first. Pass orderBy:'relevance' to get the BEST-MATCHING entities instead — a rank fusion of substring, full-text (BM25), and semantic-vector matches, top-k only (no cursor, no asOf). Prefer relevance when hunting for the right memory by topic; prefer recency (default) when scanning what changed lately or when paginating. Each entity shows at most three observations in full (matches first, or the newest when the query is only the entity's name), one-line hints for ten others (in the same order), and counts by memoryType for the rest; unshownMatches says how many matches are not in full. The whole result has a size budget, so a smaller limit shows more of each entity. To read an observation that is only hinted, search for the hint's opening words, going past the entity's own name, with limit 1 and check that the answer is the row you meant; a hint marked 'summary:' may not contain the row's own words, so search for its subject. For one that is only counted, search with more specific words. open_nodes reads everything about an entity, newest first, page by page. Relations: every relation TOUCHING a returned entity is included, unless relationsOmitted says some were trimmed (the partner may not be in this result — it's a name; open_nodes it for content). With projectId, cross-project relations are excluded (filtered against the whole project + global set).",
     inputSchema: {
       query: z.string().min(1).max(5000).describe("The search query to match against entity names, types, and observation content"),
       projectId: ProjectIdSchema,
@@ -630,19 +630,31 @@ server.registerTool(
   "open_nodes",
   {
     title: "Open Nodes",
-    description: "Open specific nodes in the knowledge graph by their names",
+    description: "Open specific nodes in the knowledge graph by their names and read their observations in full, newest first. An answer holds about 36,000 characters: an entity with more shows the newest that fit, its observationCount, and a nextCursor. To read on, open that entity by itself with the cursor; when nextCursor is absent, you have seen all of it. To find one fact in a large entity, search_nodes is quicker.",
     inputSchema: {
       names: z.array(z.string().min(1).max(500)).max(100).describe("An array of entity names to retrieve"),
+      cursor: z.string().max(100).regex(OPEN_CURSOR_PATTERN, "Not a cursor that open_nodes returned").optional().describe("nextCursor of an entity from an earlier answer, to read its older observations. Only with that one name."),
       projectId: ProjectIdSchema,
       asOf: z.string().datetime({ offset: false }).optional().describe("ISO 8601 UTC timestamp (Z suffix only — no offsets). Returns entity state as it was at this moment. Omit for current state."),
     },
-    outputSchema: { entities: z.array(EntityOutputSchema), relations: z.array(RelationOutputSchema) }
+    outputSchema: {
+      entities: z.array(EntityOutputSchema.extend({
+        observations: z.array(ObservationSchema).describe("Observations in full, newest first: all of them, or as many as fit"),
+        observationCount: z.number().optional().describe("How many active observations the entity has. Present only when this answer does not show all of them. If observations is empty all the same, open the entity by itself."),
+        nextCursor: z.string().optional().describe("Pass it as cursor, with this one name, to read the older observations. Absent when none are left."),
+      })),
+      relations: z.array(RelationOutputSchema).describe("Relations of the opened entities, SUPERSEDES first. Answers to a cursor leave them out."),
+      relationsOmitted: z.number().optional().describe("Present only when relations were left out: how many. get_connected_context with maxHops 1 lists the ones of a single entity."),
+    }
   },
-  async ({ names, projectId, asOf }) => {
-    const graph = await store.openNodes(names, normalizeProjectId(projectId), asOf);
+  async ({ names, cursor, projectId, asOf }) => {
+    if (cursor !== undefined && names.length !== 1) {
+      throw new Error('cursor continues one entity: pass exactly one name with it');
+    }
+    const opened = shapeOpenedNodes(await store.openNodes(names, normalizeProjectId(projectId), asOf), cursor);
     return {
-      content: [{ type: "text" as const, text: JSON.stringify(graph, null, 2) }],
-      structuredContent: { ...graph }
+      content: [{ type: "text" as const, text: JSON.stringify(opened) }],
+      structuredContent: { ...opened }
     };
   }
 );

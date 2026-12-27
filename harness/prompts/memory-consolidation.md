@@ -63,7 +63,7 @@ derived from stay fully protected and untouched (Pass F reads them, never writes
 
 1. **List all projects** via `mcp__memory__list_projects`
 2. **For each project**, search for entities via `mcp__memory__search_nodes` (paginate through all)
-3. **For each entity**, open it via `mcp__memory__open_nodes` and evaluate each observation:
+3. **For each entity**, open it via `mcp__memory__open_nodes` (a large one comes in pages: open it again by itself with its `nextCursor` until there is none) and evaluate each observation:
 
 ### Pass A: Freshness check
 - If the observation references a file, read/grep the file to verify the claim

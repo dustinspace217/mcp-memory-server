@@ -625,4 +625,27 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		expect(Object.keys(schema.properties.entities.items!.properties))
 			.toEqual(expect.arrayContaining(['observationCount', 'unshownHints', 'unshownMatches', 'unshownCounts']));
 	});
+
+	it('(i) open_nodes pages through an entity that is too large for one answer', async () => {
+		await store.createEntities([{ name: 'big', entityType: 'note', observations: Array.from({ length: 90 }, (_, i) => `row ${i} ${'x'.repeat(900)}`) }]);
+		const open = async (args: Record<string, unknown>) => client.callTool({ name: 'open_nodes', arguments: args });
+		const seen: string[] = [];
+		let cursor: string | undefined;
+		for (let page = 0; page < 20; page++) {
+			const result = await open({ names: ['big'], ...(cursor ? { cursor } : {}) });
+			const text = (result.content as { text: string }[])[0].text;
+			expect(text.length).toBeLessThanOrEqual(36_000);
+			expect(JSON.parse(text)).toEqual(result.structuredContent);
+			const [big] = (result.structuredContent as { entities: { observations: { content: string }[]; nextCursor?: string }[] }).entities;
+			seen.push(...big.observations.map(o => o.content));
+			cursor = big.nextCursor;
+			if (!cursor) break;
+		}
+		expect(seen).toHaveLength(90);
+		expect(new Set(seen).size).toBe(90);
+		// A cursor belongs to one entity, and a made-up one is refused, not read as "no more".
+		const { nextCursor } = ((await open({ names: ['big'] })).structuredContent as { entities: { nextCursor: string }[] }).entities[0];
+		expect((await open({ names: ['big', 'other'], cursor: nextCursor })).isError).toBe(true);
+		expect((await open({ names: ['big'], cursor: 'nonsense' })).isError).toBe(true);
+	});
 });
