@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { shapeSearchResult, shapeOpenedNodes, rankObservations } from '../result-budget.js';
+import { shapeSearchResult, shapeOpenedNodes, rankObservations, OPEN_CURSOR_PATTERN } from '../result-budget.js';
 import type { Entity, Observation, PaginatedKnowledgeGraph } from '../types.js';
 
 const NO_HITS = new Map<string, number>();
@@ -335,6 +335,51 @@ describe('shapeOpenedNodes', () => {
 		expect(out.entities[1]).not.toHaveProperty('nextCursor');
 		expect(out.entities[0].observations.length).toBeGreaterThan(5);
 		expect(out.entities[0].nextCursor).toBeDefined();
+	});
+
+	it('gives a cursor to an entity whose first row did not fit, so that no cursor always means done', () => {
+		const many = Array.from({ length: 12 }, (_, i) => entity(`e${i}`, [obs(`${i} ${'x'.repeat(900)}`, 1)]));
+		const out = shapeOpenedNodes(graph(many), undefined, 8_000);
+		const empty = out.entities.filter(e => e.observations.length === 0);
+		expect(empty.length).toBeGreaterThan(0);
+		for (const e of out.entities) expect(e.nextCursor === undefined, e.name).toBe(e.observations.length === 1);
+		const i = many.findIndex(e => e.name === empty[0].name);
+		expect(shapeOpenedNodes(graph([many[i]]), empty[0].nextCursor, 8_000).entities[0].observations).toHaveLength(1);
+	});
+
+	it('pages through dates in any form that old data may hold', () => {
+		const odd = ['2026-01-01T00:00:00+00:00', '01/02/2026', '', '2026-01-03'];
+		const rows = odd.flatMap(createdAt => Array.from({ length: 10 }, (_, i) => ({ ...obs(`${createdAt} ${i} ${'x'.repeat(190)}`), createdAt })));
+		const e = entity('e', rows);
+		let cursor: string | undefined;
+		const seen: string[] = [];
+		for (let i = 0; i < 40; i++) {
+			const page = shapeOpenedNodes(graph([e]), cursor, 3_000).entities[0];
+			seen.push(...page.observations.map(o => o.content));
+			cursor = page.nextCursor;
+			if (!cursor) break;
+			expect(cursor).toMatch(OPEN_CURSOR_PATTERN);
+		}
+		expect(seen).toHaveLength(40);
+		expect(new Set(seen).size).toBe(40);
+	});
+
+	it('refuses the cursor of another entity instead of skipping its newer rows', () => {
+		const { nextCursor } = shapeOpenedNodes(graph([entity('one', filler(60, 'a'))]), undefined, 5_000).entities[0];
+		expect(() => shapeOpenedNodes(graph([entity('two', filler(60, 'b'))]), nextCursor, 5_000)).toThrow(/another entity/);
+	});
+
+	it('refuses a cursor when the date asked about has changed', () => {
+		// Without this, leaving asOf out on page two would mix a past state with today's.
+		const e = entity('one', filler(60, 'a'));
+		const { nextCursor } = shapeOpenedNodes(graph([e]), undefined, 5_000, '2026-01-01T00:00:00Z').entities[0];
+		expect(() => shapeOpenedNodes(graph([e]), nextCursor, 5_000)).toThrow(/asOf/);
+		expect(shapeOpenedNodes(graph([e]), nextCursor, 5_000, '2026-01-01T00:00:00Z').entities[0].observations.length).toBeGreaterThan(0);
+	});
+
+	it('says so when the names alone fill the answer', () => {
+		const many = Array.from({ length: 40 }, (_, i) => entity(`${i} ${'n'.repeat(200)}`, [obs('one', 1)]));
+		expect(() => shapeOpenedNodes(graph(many), undefined, 5_000)).toThrow(/fewer/);
 	});
 
 	it('puts rows without a date last and can page past them', () => {

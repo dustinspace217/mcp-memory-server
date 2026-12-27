@@ -19,6 +19,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { OPEN_CURSOR_PATTERN } from '../result-budget.js';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -135,6 +136,7 @@ const ReadGraphInputSchema = z.object({
 const OpenNodesInputSchema = z.object({
 	names: z.array(z.string().min(1).max(500)).max(100)
 		.describe("An array of entity names to retrieve"),
+	cursor: z.string().max(100).regex(OPEN_CURSOR_PATTERN).optional(),
 	projectId: ProjectIdSchema,
 	asOf: AsOfSchema,
 });

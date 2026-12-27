@@ -54,8 +54,8 @@ const HINT_SHARE = 0.25;
 /**
  * Share of the budget relations may use. Without it, a page of 40 well-linked
  * entities can spend most of the budget on relations. The share is a judgement,
- * not a measured optimum: observations are what a search is for, and open_nodes
- * returns every relation.
+ * not a measured optimum: observations are what a search is for, and
+ * get_connected_context lists relations.
  */
 const RELATION_SHARE = 0.25;
 
@@ -346,24 +346,38 @@ export type OpenedEntity = Entity & {
 /** What open_nodes returns. relationsOmitted is present only when some were left out. */
 export type OpenedNodes = { entities: OpenedEntity[]; relations: Relation[]; relationsOmitted?: number };
 
-/** What a cursor of open_nodes looks like: the date and a short hash of the last row shown. */
-export const OPEN_CURSOR_PATTERN = /^(unknown|\d{4}-\d\d-\d\dT[\d:.]+Z)\/[0-9a-f]{12}$/;
+/** A short hash of a text, in hexadecimal. */
+function shortHash(text: string, length: number): string {
+	return createHash('sha256').update(text).digest('hex').slice(0, length);
+}
 
 /**
- * The place of a row in open_nodes' order, also used as the cursor. Rows written together
- * share a date, so a hash of the text decides between them. Within one entity no two
- * active rows have the same text. A row number would not do: the weekly cleanup replaces
- * rows while it reads, which moves every later row and would make it skip some.
+ * The place of a row in open_nodes' order: its date, and a hash of its text because rows
+ * written together share a date. Within one entity no two active rows have the same text.
+ * A row number would not do: the weekly cleanup replaces rows while it reads, which moves
+ * every later row and would make it skip some.
  */
 function rowKey(o: Observation): string {
-	return `${o.createdAt}/${createHash('sha256').update(o.content).digest('hex').slice(0, 12)}`;
+	return `${o.createdAt}/${shortHash(o.content, 12)}`;
 }
 
 /** Newest first by row key; rows without a date come last. Equal dates go by hash, ascending. */
 function byRowKey(a: string, b: string): number {
-	const [[dateA, hashA], [dateB, hashB]] = [a, b].map(k => k.replace(/^unknown/, '').split('/'));
+	const [dateA, dateB] = [a, b].map(k => k.slice(0, -13).replace(/^unknown$/, ''));
 	if (dateA !== dateB) return dateA < dateB ? 1 : -1;
+	const [hashA, hashB] = [a, b].map(k => k.slice(-12));
 	return hashA < hashB ? -1 : hashA > hashB ? 1 : 0;
+}
+
+/** The key before every row: '~' sorts after any date. For an entity of which nothing fit. */
+const BEFORE_ALL_ROWS = '~/000000000000';
+
+/** What a cursor looks like: a row key, then a mark of what was opened; see openMark. */
+export const OPEN_CURSOR_PATTERN = /^.{0,60}\/[0-9a-f]{12}\.[0-9a-f]{6}$/;
+
+/** Marks a cursor with its entity and asOf. With another of either, rows would be skipped without a sign. */
+function openMark(entityName: string, asOf: string | undefined): string {
+	return shortHash(`${entityName}\n${asOf ?? ''}`, 6);
 }
 
 /**
@@ -377,12 +391,21 @@ function byRowKey(a: string, b: string): number {
  * @param graph - What store.openNodes returned; not modified
  * @param cursor - nextCursor of an earlier answer; the caller then opens that one entity
  * @param budget - Character limit; a parameter so tests can use small values
+ * @param asOf - The date the caller asked about, if any; only to check the cursor
+ * @throws When the cursor belongs to another entity or asOf, or when there are too many
+ *   entities for one answer
  */
 export function shapeOpenedNodes(
 	graph: Readonly<KnowledgeGraph>,
 	cursor?: string,
 	budget: number = SEARCH_RESULT_CHAR_BUDGET,
+	asOf?: string,
 ): OpenedNodes {
+	if (cursor !== undefined && graph.entities.some(e => openMark(e.name, asOf) !== cursor.slice(-6))) {
+		throw new Error('This cursor belongs to another entity or another asOf. Use the nextCursor that came with this entity, and the same asOf.');
+	}
+	const after = cursor?.slice(0, -7);
+
 	// The first answer has shown the relations, so later ones leave the space to text.
 	const relations = cursor === undefined ? keepRelations(graph.relations, budget) : [];
 	const relationsOmitted = graph.relations.length - relations.length;
@@ -390,15 +413,19 @@ export function shapeOpenedNodes(
 
 	const rows = graph.entities.map(e => e.observations
 		.map(o => ({ o, key: rowKey(o) }))
-		.filter(row => cursor === undefined || byRowKey(row.key, cursor) > 0)
+		.filter(row => after === undefined || byRowKey(row.key, after) > 0)
 		.sort((a, b) => byRowKey(a.key, b.key)));
 	const texts = rows.map(r => r.map(row => row.o));
 
 	const shells = graph.entities.map((e, i) => ({
-		...e, observations: [], observationCount: e.observations.length, nextCursor: rows[i][0]?.key ?? '',
+		...e, observations: [], observationCount: e.observations.length, nextCursor: `${rows[i][0]?.key}.${openMark(e.name, asOf)}`,
 	}));
+	const space = budget - JSON.stringify({ entities: shells, ...outer }).length;
+	if (space < 0 && shells.length > 1) {
+		throw new Error(`${shells.length} entities are too many for one answer: their names and relations alone fill it. Open fewer at a time.`);
+	}
 	const shown = texts.map(() => 0);
-	takeInRounds(texts, shown, budget - JSON.stringify({ entities: shells, ...outer }).length);
+	takeInRounds(texts, shown, space);
 	// One entity always gets a row, or a row larger than the budget would end the paging.
 	if (texts.length === 1 && shown[0] === 0 && texts[0].length > 0) shown[0] = 1;
 
@@ -406,7 +433,7 @@ export function shapeOpenedNodes(
 		...e,
 		observations: texts[i].slice(0, shown[i]),
 		...(shown[i] < e.observations.length ? { observationCount: e.observations.length } : {}),
-		...(shown[i] > 0 && shown[i] < texts[i].length ? { nextCursor: rows[i][shown[i] - 1].key } : {}),
+		...(shown[i] < texts[i].length ? { nextCursor: `${rows[i][shown[i] - 1]?.key ?? BEFORE_ALL_ROWS}.${openMark(e.name, asOf)}` } : {}),
 	}));
 	return { entities, ...outer };
 }

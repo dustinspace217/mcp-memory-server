@@ -63,7 +63,7 @@ derived from stay fully protected and untouched (Pass F reads them, never writes
 
 1. **List all projects** via `mcp__memory__list_projects`
 2. **For each project**, search for entities via `mcp__memory__search_nodes` (paginate through all)
-3. **For each entity**, open it via `mcp__memory__open_nodes` (a large one comes in pages: open it again by itself with its `nextCursor` until there is none) and evaluate each observation:
+3. **For each entity**, open it via `mcp__memory__open_nodes` (a large one comes in pages, newest first: read on with its `nextCursor` at least through everything written since the last run) and evaluate each observation:
 
 ### Pass A: Freshness check
 - If the observation references a file, read/grep the file to verify the claim
@@ -165,9 +165,10 @@ has already been computed by `run-consolidation.sh` and written to
 ## Time Management
 
 This session has a ~2-hour hard timeout (7200s). Process all entities — do not skip
-any; you run on a 1M-context model, so you can hold the whole graph and should aim to
-cover it in ONE coherent pass (paginate `read_graph` through every page — don't stop at
-the first). When you estimate roughly 5 minutes of work remaining, stop processing new
+any, but do not try to read every old row: the store holds more text (7.7 million characters
+on 2026-12-27) than even a 1M-token context. First cover everything written since the last
+successful run, in every entity; then older rows as far as time allows, and say in the report
+what was not read. When you estimate roughly 5 minutes of work remaining, stop processing new
 entities and produce your summary report. An incomplete run with a summary is far more
 useful than a complete run killed by the timeout with no output.
 

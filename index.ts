@@ -334,7 +334,7 @@ const SearchOutputSchema = {
     unshownCounts: z.record(z.number()).optional().describe("How many further observations are neither shown nor hinted, by memoryType"),
   })),
   relations: z.array(RelationOutputSchema).describe("Relations touching a returned entity, SUPERSEDES first; some are left out when relationsOmitted is present. The partner endpoint may not be in this response: it is a name. With projectId, cross-project relations are excluded."),
-  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. get_connected_context with maxHops 1 lists the ones of a single entity."),
+  relationsOmitted: z.number().optional().describe("Present only when relations were left out to keep the result readable: how many. get_connected_context with maxHops 1 lists those of a single entity (50 neighbours unless maxNodes says more)."),
   totalCount: z.number().describe("Matching entities found, returned or not. When it is larger than what you received over all pages and nextCursor is null, the rest did not fit: raise the limit, use more specific words, or in relevance order switch to the default order and its cursor. It is a minimum: the search by meaning reads only the nearest observations, so an equal number does not prove that nothing else exists. With asOf, observations replaced since that date are found only by exact text, not by meaning: try single words, or entity_timeline for one entity."),
 };
 
@@ -630,7 +630,7 @@ server.registerTool(
   "open_nodes",
   {
     title: "Open Nodes",
-    description: "Open specific nodes in the knowledge graph by their names and read their observations in full, newest first. An answer holds about 36,000 characters: an entity with more shows the newest that fit, its observationCount, and a nextCursor. To read on, open that entity by itself with the cursor; when nextCursor is absent, you have seen all of it. To find one fact in a large entity, search_nodes is quicker.",
+    description: "Open specific nodes in the knowledge graph by their names and read their observations in full, newest first. An answer holds about 36,000 characters: an entity with more shows the newest that fit, its observationCount, and a nextCursor. To read on, open that entity by itself with the cursor; without a nextCursor you have seen all of it. Observations written after your first page are not shown on later ones; pass the same asOf on every page for a fixed state. To find one fact in a large entity, search_nodes is quicker.",
     inputSchema: {
       names: z.array(z.string().min(1).max(500)).max(100).describe("An array of entity names to retrieve"),
       cursor: z.string().max(100).regex(OPEN_CURSOR_PATTERN, "Not a cursor that open_nodes returned").optional().describe("nextCursor of an entity from an earlier answer, to read its older observations. Only with that one name."),
@@ -640,18 +640,18 @@ server.registerTool(
     outputSchema: {
       entities: z.array(EntityOutputSchema.extend({
         observations: z.array(ObservationSchema).describe("Observations in full, newest first: all of them, or as many as fit"),
-        observationCount: z.number().optional().describe("How many active observations the entity has. Present only when this answer does not show all of them. If observations is empty all the same, open the entity by itself."),
+        observationCount: z.number().optional().describe("How many active observations the entity has. Present only when this answer does not show all of them."),
         nextCursor: z.string().optional().describe("Pass it as cursor, with this one name, to read the older observations. Absent when none are left."),
       })),
       relations: z.array(RelationOutputSchema).describe("Relations of the opened entities, SUPERSEDES first. Answers to a cursor leave them out."),
-      relationsOmitted: z.number().optional().describe("Present only when relations were left out: how many. get_connected_context with maxHops 1 lists the ones of a single entity."),
+      relationsOmitted: z.number().optional().describe("Present only when relations were left out: how many. get_connected_context with maxHops 1 lists those of a single entity (50 neighbours unless maxNodes says more)."),
     }
   },
   async ({ names, cursor, projectId, asOf }) => {
     if (cursor !== undefined && names.length !== 1) {
       throw new Error('cursor continues one entity: pass exactly one name with it');
     }
-    const opened = shapeOpenedNodes(await store.openNodes(names, normalizeProjectId(projectId), asOf), cursor);
+    const opened = shapeOpenedNodes(await store.openNodes(names, normalizeProjectId(projectId), asOf), cursor, SEARCH_RESULT_CHAR_BUDGET, asOf);
     return {
       content: [{ type: "text" as const, text: JSON.stringify(opened) }],
       structuredContent: { ...opened }

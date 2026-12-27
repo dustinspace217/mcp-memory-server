@@ -643,7 +643,21 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		}
 		expect(seen).toHaveLength(90);
 		expect(new Set(seen).size).toBe(90);
-		// A cursor belongs to one entity, and a made-up one is refused, not read as "no more".
+		// With asOf every page shows the same state, also when a row is replaced in between.
+		const asOf = new Date(Date.now() + 1000).toISOString();
+		const before = (await open({ names: ['big'], asOf })).structuredContent as { entities: { observations: { content: string }[]; nextCursor?: string }[] };
+		await new Promise(resolve => setTimeout(resolve, 1100));
+		const last = `row 0 ${'x'.repeat(900)}`;
+		await store.supersedeObservations([{ entityName: 'big', oldContent: last, newContent: 'replaced' }]);
+		const snapshot = before.entities[0].observations.map(o => o.content);
+		for (let next = before.entities[0].nextCursor; next;) {
+			const { entities: [page] } = (await open({ names: ['big'], asOf, cursor: next })).structuredContent as typeof before;
+			snapshot.push(...page.observations.map(o => o.content));
+			next = page.nextCursor;
+		}
+		expect(snapshot).toHaveLength(90);
+		expect(snapshot).toContain(last);
+		// A cursor goes with one name, and a made-up one is refused, not read as "no more".
 		const { nextCursor } = ((await open({ names: ['big'] })).structuredContent as { entities: { nextCursor: string }[] }).entities[0];
 		expect((await open({ names: ['big', 'other'], cursor: nextCursor })).isError).toBe(true);
 		expect((await open({ names: ['big'], cursor: 'nonsense' })).isError).toBe(true);
