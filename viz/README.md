@@ -2,7 +2,7 @@
 
 A self-contained visual explorer for the MCP memory-server knowledge graph —
 entities as nodes, relations as directed edges, observations in a detail panel.
-Screenshots are in the [main README](../README.md).
+A screenshot is in the [main README](../README.md).
 
 > **Privacy note:** the generated `index.html` / `index-3d.html` embed the FULL
 > CONTENT of your memory database directly in the page (that's what makes them
@@ -34,7 +34,8 @@ Re-run `generate.py` any time the memory changes to refresh the picture.
 
 Options:
 - `--db PATH`  — point at a different database (default `~/.claude/memory.db`)
-- `--out PATH` — write the HTML somewhere else (default `./index.html`)
+- `--out PATH` — write the HTML somewhere else (default `./index.html`). The page loads
+  its libraries from `vendor/`, so copy that folder next to it
 
 ## In the viewer
 
