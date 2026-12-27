@@ -113,7 +113,7 @@ const SearchNodesInputSchema = z.object({
 	cursor: z.string().max(10000).optional()
 		.describe("Opaque cursor from a previous response for fetching the next page"),
 	limit: z.number().int().min(1).max(100).optional().default(12)
-		.describe("Max entities per page (default 40, max 100)"),
+		.describe("Max entities per page (default 12, max 100)"),
 	asOf: AsOfSchema,
 	memoryType: z.string().min(1).max(50).optional()
 		.describe("Filter results to entities with at least one observation matching this memory_type"),

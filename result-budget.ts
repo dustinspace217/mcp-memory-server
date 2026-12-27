@@ -60,7 +60,7 @@ const RELATION_SHARE = 0.25;
 export type ShapedEntity = Entity & {
 	/** All active observations the entity has. */
 	observationCount?: number;
-	/** One line per observation, matches first, then newest; see hintLine. */
+	/** One line per observation, in the order of hintOrder; see hintLine. */
 	unshownHints?: string[];
 	/** How many of the observations not shown in full matched the query, hinted ones included. */
 	unshownMatches?: number;
@@ -145,7 +145,8 @@ export function rankObservations(
 	const inName = wordsOf(entityName);
 	const asked = wordsOf(query).split(' ').filter(w => w !== '');
 	const required = asked.filter(w => !inName.includes(` ${w} `));
-	const byName = asked.length > 0 && required.length === 0;
+	const spelledTogether = asked.join('') === inName.replaceAll(' ', '');
+	const byName = asked.length > 0 && (required.length === 0 || spelledTogether);
 	const keyed = observations.map(o => {
 		const text = o.content.toLowerCase();
 		const typed = memoryType !== undefined && o.memoryType === memoryType ? 1 : 0;
@@ -240,8 +241,8 @@ function takeInRounds(queues: readonly (readonly unknown[])[], taken: number[], 
 
 /**
  * Turns a store result into what search_nodes returns. Per entity: up to three
- * observations in full, matches first; one-line hints for ten others, again matches
- * first; counts by memoryType for the rest. An entity with three or fewer observations
+ * observations in full and one-line hints for ten others, both in the order of
+ * rankObservations; counts by memoryType for the rest. An entity with three or fewer observations
  * keeps them all and gains no fields, as long as the budget allows.
  *
  * What the budget cuts is not lost silently: a full text that does not fit can

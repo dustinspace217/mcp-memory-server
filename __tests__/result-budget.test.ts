@@ -83,6 +83,8 @@ describe('rankObservations', () => {
 		}
 		expect(rankObservations('hub-thread', [near, says, newest, decision], 'hub-thread', 'decision', hits).map(r => r.o))
 			.toEqual([decision, newest, near, says]);
+		// The store finds an entity by its name however it is spelled, so this has to as well.
+		expect(rankObservations('hub-thread', [near, says, newest], 'hubthread', undefined, hits)[0].o).toBe(newest);
 		// One word more is a question about a topic, so the match comes first again.
 		expect(rankObservations('hub-thread', [newest, says], 'hub-thread began', undefined, NO_HITS)[0].o).toBe(says);
 	});
