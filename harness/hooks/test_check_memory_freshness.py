@@ -2,11 +2,11 @@
 """
 Smoke tests for check-memory-freshness.py (Tier 1 of memory freshness system).
 
-Run:
-    python3 /home/dustin/.claude/hooks/test_check_memory_freshness.py
+Run, from the folder this file is in (it tests the hook next to it):
+    python3 test_check_memory_freshness.py
 
 Or via unittest discovery:
-    python3 -m unittest /home/dustin/.claude/hooks/test_check_memory_freshness.py
+    python3 -m unittest test_check_memory_freshness.py
 
 These tests use a temp SQLite database (so the live memory.db is never
 touched) and monkey-patch ALLOW_LIST_ROOTS / PROJECT_ROOT_BASE_RESOLVED on
@@ -49,9 +49,10 @@ import unittest        # stdlib test framework — no pytest install needed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Path to the hook script under test. Hardcoded because this test is
-# colocated with the script and intended to be run from anywhere.
-HOOK_PATH = Path("/home/dustin/.claude/hooks/check-memory-freshness.py")
+# Path to the hook script under test: the copy next to this file. The repo's
+# test therefore checks the repo's hook and the deployed test the deployed one;
+# a fixed path made a fresh clone test a file it does not have (TA-6).
+HOOK_PATH = Path(__file__).resolve().parent / "check-memory-freshness.py"
 
 
 def import_hook():
@@ -188,6 +189,14 @@ def open_test_db_readonly(db_path):
 
 
 # ─── tests ─────────────────────────────────────────────────────────────────
+
+
+class TestHookUnderTest(unittest.TestCase):
+	"""The suite must test the hook beside it, not another machine's copy."""
+
+	def test_hook_is_the_file_next_to_this_test(self):
+		"""Fails from a clone if HOOK_PATH names a deployed copy again (TA-6)."""
+		self.assertEqual(HOOK_PATH.parent, Path(__file__).resolve().parent)
 
 
 class TestEnvelopeContract(unittest.TestCase):

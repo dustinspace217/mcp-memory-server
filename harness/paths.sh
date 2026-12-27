@@ -45,7 +45,10 @@ _sed_replacement() {
 # returns the text that install.sh would write to the deployed location.
 # Returns non-zero if a configured path cannot be used (see _sed_replacement).
 # Order matters: the longest paths go first so substring matches don't
-# clobber each other. AUDIT_STATE_DIR shares a prefix with $HOME but not
+# clobber each other. The dots in the origin paths become [.], because a bare
+# dot in a sed pattern matches any character ("/home/dustin/xclaude" would be
+# rewritten too, WC-8); [.] rather than \. avoids bash's own backslash rules.
+# AUDIT_STATE_DIR shares a prefix with $HOME but not
 # with the others, and SRC_CLAUDE_HOME / SRC_WORKSPACE_BASE share the
 # /home/dustin/ prefix but are distinct.
 substitute_paths() {
@@ -54,8 +57,8 @@ substitute_paths() {
 	workspace="$(_sed_replacement "$WORKSPACE_BASE")" || return 1
 	home="$(_sed_replacement "$CLAUDE_HOME")" || return 1
 	sed \
-		-e "s|$SRC_AUDIT_STATE_DIR|$audit|g" \
-		-e "s|$SRC_WORKSPACE_BASE|$workspace|g" \
-		-e "s|$SRC_CLAUDE_HOME|$home|g" \
+		-e "s|${SRC_AUDIT_STATE_DIR//./[.]}|$audit|g" \
+		-e "s|${SRC_WORKSPACE_BASE//./[.]}|$workspace|g" \
+		-e "s|${SRC_CLAUDE_HOME//./[.]}|$home|g" \
 		"$@"
 }
