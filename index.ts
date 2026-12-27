@@ -17,7 +17,7 @@ import { migrateJsonToJsonl } from './jsonl-reader.js';
 import { RELATION_TYPE_GUIDANCE } from './relation-types.js';
 import { SqliteStore } from './sqlite-store.js';
 import { normalizeEntityName } from './normalize-name.js';
-import { OPEN_CURSOR_PATTERN, SEARCH_RESULT_CHAR_BUDGET, shapeOpenedNodes, shapeSearchResult, type ShapedSearchResult } from './result-budget.js';
+import { SEARCH_RESULT_CHAR_BUDGET, shapeOpenedNodes, shapeSearchResult, type ShapedSearchResult } from './result-budget.js';
 // Cosine gates are model-geometry-coupled and env-overridable (see embedding.ts);
 // the tool schemas quote/default from the resolved values so the advertised
 // numbers can never drift from the enforced ones.
@@ -633,7 +633,7 @@ server.registerTool(
     description: "Open specific nodes in the knowledge graph by their names and read their observations in full, newest first. An answer holds about 36,000 characters: an entity with more shows the newest that fit, its observationCount, and a nextCursor. To read on, open that entity by itself with the cursor; without a nextCursor you have seen all of it. Observations written after your first page are not shown on later ones; pass the same asOf on every page for a fixed state. To find one fact in a large entity, search_nodes is quicker.",
     inputSchema: {
       names: z.array(z.string().min(1).max(500)).max(100).describe("An array of entity names to retrieve"),
-      cursor: z.string().max(100).regex(OPEN_CURSOR_PATTERN, "Not a cursor that open_nodes returned").optional().describe("nextCursor of an entity from an earlier answer, to read its older observations. Only with that one name."),
+      cursor: z.string().max(100).optional().describe("nextCursor of an entity from an earlier answer, to read its older observations. Only with that one name."),
       projectId: ProjectIdSchema,
       asOf: z.string().datetime({ offset: false }).optional().describe("ISO 8601 UTC timestamp (Z suffix only — no offsets). Returns entity state as it was at this moment. Omit for current state."),
     },

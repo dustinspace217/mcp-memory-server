@@ -372,10 +372,11 @@ function byRowKey(a: string, b: string): number {
 /** The key before every row: '~' sorts after any date. For an entity of which nothing fit. */
 const BEFORE_ALL_ROWS = '~/000000000000';
 
-/** What a cursor looks like: a row key, then a mark of what was opened; see openMark. */
-export const OPEN_CURSOR_PATTERN = /^.{0,60}\/[0-9a-f]{12}\.[0-9a-f]{6}$/;
-
-/** Marks a cursor with its entity and asOf. With another of either, rows would be skipped without a sign. */
+/**
+ * The end of a cursor, after the row key: a mark of its entity and asOf. With another of
+ * either, rows would be skipped without a sign, so shapeOpenedNodes refuses it. That also
+ * refuses anything that is not a cursor.
+ */
 function openMark(entityName: string, asOf: string | undefined): string {
 	return shortHash(`${entityName}\n${asOf ?? ''}`, 6);
 }
