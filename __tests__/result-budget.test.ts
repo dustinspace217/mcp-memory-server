@@ -367,6 +367,8 @@ describe('shapeOpenedNodes', () => {
 	it('refuses the cursor of another entity instead of skipping its newer rows', () => {
 		const { nextCursor } = shapeOpenedNodes(graph([entity('one', filler(60, 'a'))]), undefined, 5_000).entities[0];
 		expect(() => shapeOpenedNodes(graph([entity('two', filler(60, 'b'))]), nextCursor, 5_000)).toThrow(/another entity/);
+		// The mark alone is not a cursor either: it would read as "after every row".
+		expect(() => shapeOpenedNodes(graph([entity('one', filler(60, 'a'))]), nextCursor!.slice(-6), 5_000)).toThrow();
 	});
 
 	it('refuses a cursor when the date asked about has changed', () => {
@@ -380,6 +382,9 @@ describe('shapeOpenedNodes', () => {
 	it('says so when the names alone fill the answer', () => {
 		const many = Array.from({ length: 40 }, (_, i) => entity(`${i} ${'n'.repeat(200)}`, [obs('one', 1)]));
 		expect(() => shapeOpenedNodes(graph(many), undefined, 5_000)).toThrow(/fewer/);
+		// Entities without observations need no room for a count or a cursor.
+		const bare = Array.from({ length: 18 }, (_, i) => entity(`${i} ${'n'.repeat(170)}`, []));
+		expect(shapeOpenedNodes(graph(bare), undefined, 5_000).entities).toHaveLength(18);
 	});
 
 	it('puts rows without a date last and can page past them', () => {

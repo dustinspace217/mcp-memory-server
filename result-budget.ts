@@ -374,8 +374,7 @@ const BEFORE_ALL_ROWS = '~/000000000000';
 
 /**
  * The end of a cursor, after the row key: a mark of its entity and asOf. With another of
- * either, rows would be skipped without a sign, so shapeOpenedNodes refuses it. That also
- * refuses anything that is not a cursor.
+ * either, rows would be skipped without a sign, so shapeOpenedNodes refuses it.
  */
 function openMark(entityName: string, asOf: string | undefined): string {
 	return shortHash(`${entityName}\n${asOf ?? ''}`, 6);
@@ -402,8 +401,9 @@ export function shapeOpenedNodes(
 	budget: number = SEARCH_RESULT_CHAR_BUDGET,
 	asOf?: string,
 ): OpenedNodes {
-	if (cursor !== undefined && graph.entities.some(e => openMark(e.name, asOf) !== cursor.slice(-6))) {
-		throw new Error('This cursor belongs to another entity or another asOf. Use the nextCursor that came with this entity, and the same asOf.');
+	const whole = cursor === undefined || /\/[0-9a-f]{12}\.[0-9a-f]{6}$/.test(cursor);
+	if (!whole || (cursor !== undefined && graph.entities.some(e => openMark(e.name, asOf) !== cursor.slice(-6)))) {
+		throw new Error('This cursor is damaged, or belongs to another entity or another asOf. Use the nextCursor that came with this entity, and the same asOf.');
 	}
 	const after = cursor?.slice(0, -7);
 
@@ -419,7 +419,8 @@ export function shapeOpenedNodes(
 	const texts = rows.map(r => r.map(row => row.o));
 
 	const shells = graph.entities.map((e, i) => ({
-		...e, observations: [], observationCount: e.observations.length, nextCursor: `${rows[i][0]?.key}.${openMark(e.name, asOf)}`,
+		...e, observations: [],
+		...(rows[i].length > 0 ? { observationCount: e.observations.length, nextCursor: `${rows[i][0].key}.${openMark(e.name, asOf)}` } : {}),
 	}));
 	const space = budget - JSON.stringify({ entities: shells, ...outer }).length;
 	if (space < 0 && shells.length > 1) {

@@ -124,7 +124,7 @@ Check if a deep freshness audit is warranted. This runs conditionally to avoid u
 
 5. IF AUDIT TRIGGERED:
    a. For each flagged entity (up to 30, sorted by drift):
-      - Find what it says about the cited file: mcp__memory__search_nodes for the entity name plus the file name (mcp__memory__open_nodes shows the newest observations first, in pages; stale ones are often older)
+      - Find what it says about the cited file: mcp__memory__search_nodes with the file name alone, and look for this entity in the answer. If it is not there, open it with mcp__memory__open_nodes and read on with its nextCursor (the newest observations come first; stale ones are often older)
       - Read the cited file (or relevant section)
       - For stale observations: supersede with corrected content (preserve information, never write tombstones)
    b. Update watermark: mkdir -p /home/dustin/.local/state/claude-memory-audit && date -u +'%Y-%m-%dT%H:%M:%SZ' > /home/dustin/.local/state/claude-memory-audit/last-audit.timestamp

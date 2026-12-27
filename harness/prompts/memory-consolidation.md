@@ -166,9 +166,10 @@ has already been computed by `run-consolidation.sh` and written to
 
 This session has a ~2-hour hard timeout (7200s). Process all entities — do not skip
 any, but do not try to read every old row: the store holds more text (7.7 million characters
-on 2026-12-27) than even a 1M-token context. First cover everything written since the last
-successful run, in every entity; then older rows as far as time allows, and say in the report
-what was not read. When you estimate roughly 5 minutes of work remaining, stop processing new
+on 2026-12-27) than even a 1M-token context. List the entities by their newest row, read-only:
+`sqlite3 -readonly ~/.claude/memory.db "SELECT e.name, e.project, MAX(o.created_at) AS newest, COUNT(*) FROM entities e JOIN observations o ON o.entity_id=e.id AND o.superseded_at='' WHERE e.superseded_at='' GROUP BY e.id ORDER BY newest DESC"`.
+First cover everything written since the last successful run, in every entity; then older rows
+as far as time allows, and say in the report what was not read. When you estimate roughly 5 minutes of work remaining, stop processing new
 entities and produce your summary report. An incomplete run with a summary is far more
 useful than a complete run killed by the timeout with no output.
 
