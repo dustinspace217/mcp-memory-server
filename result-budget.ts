@@ -151,7 +151,8 @@ export function rankObservations(
 		const text = o.content.toLowerCase();
 		const typed = memoryType !== undefined && o.memoryType === memoryType ? 1 : 0;
 		const whole = !byName && phrase !== '' && text.includes(phrase) ? 1 : 0;
-		const plain = required.length > 0 ? wordsOf(o.content) : '';
+		// Empty for a name, so that no row counts as having every word of it.
+		const plain = byName ? '' : wordsOf(o.content);
 		const every = required.length > 0 && required.every(w => plain.includes(` ${w} `)) ? 1 : 0;
 		const closeness = byName ? -Infinity : -(semanticHits.get(o.content) ?? Infinity);
 		const hit = whole === 1 || every === 1 || closeness > -Infinity;
