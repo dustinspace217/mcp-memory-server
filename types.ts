@@ -264,11 +264,10 @@ export interface PaginationParams {
 export interface PaginatedKnowledgeGraph extends KnowledgeGraph {
   nextCursor: string | null;  // null = no more pages
   totalCount: number;         // Total matching entities (may vary between pages if data mutates). For a search it includes entities found by meaning that did not fit the page; the cursor does not reach those
-  /** Present (non-empty) only when orderBy:'relevance' ran but one of its candidate
-   *  lists was LOST to an error or transient unavailability — 'fts' when the BM25
-   *  query failed, 'vector' when the KNN list failed or the embedding model was
-   *  still loading / had failed. Set in both orders ('fts' only in relevance,
-   *  the one that uses it). Degradation changes result MEMBERSHIP (FTS-only
+  /** Present (non-empty) only when a search lost one of its candidate lists to an
+   *  error or unavailability — 'fts' when the BM25 query failed (relevance order only,
+   *  the one that uses it), 'vector' when the KNN list failed, the embedding model was
+   *  still loading / had failed, or the vector extension did not load (both orders). Degradation changes result MEMBERSHIP (FTS-only
    *  diacritic matches and vector-only semantic matches exist in no other list),
    *  so per goal A it must surface to the caller, not just stderr. Deliberately
    *  NOT set when vector search is configured off (MEMORY_VECTOR_SEARCH=off):

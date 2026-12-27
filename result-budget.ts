@@ -24,7 +24,7 @@ import type { Entity, Observation, PaginatedKnowledgeGraph, Relation } from './t
 /** Most observations of one entity returned with their full text. */
 const FULL_PER_ENTITY = 3;
 
-/** Most one-line hints per entity: matches not shown in full first, then the newest. */
+/** Most one-line hints per entity; see hintOrder for which rows get them. */
 const HINTS_PER_ENTITY = 10;
 
 /**
@@ -96,11 +96,11 @@ function isNamed(entityName: string, query: string): boolean {
 /** An observation with the reasons it may be shown; see rankObservations. */
 export type RankedRow = { o: Observation; matched: boolean; direct: boolean };
 
-/** The order in which rows get a hint: matches in rank order, then the others newest first. */
+/** The order in which rows get a hint: direct ones in rank order, then the others newest first. */
 function hintOrder(rows: readonly RankedRow[]): Observation[] {
 	return [
-		...rows.filter(r => r.matched).map(r => r.o),
-		...rows.filter(r => !r.matched).map(r => r.o).sort(newestFirst),
+		...rows.filter(r => r.direct).map(r => r.o),
+		...rows.filter(r => !r.direct).map(r => r.o).sort(newestFirst),
 	];
 }
 
@@ -117,16 +117,20 @@ function hintOrder(rows: readonly RankedRow[]): Observation[] {
  *
  * Words that are in the entity's name are not required of its rows: they say
  * which entity is meant, and its rows seldom repeat them. When that is every word
- * of the query, the entity was found by its name and all its rows are direct.
+ * of the query, the entity was found by its name: all its rows are direct, and only
+ * type and age order them. Such a query asks how things stand now, and closeness to a
+ * name says nothing about that. Ranked by closeness, a search for one thread of 266
+ * rows put its 250th newest first and did not show the newest at all (2026-12-27).
  *
  * @param entityName - Name of the entity the observations belong to
  * @param observations - The entity's observations, as the store returned them
  * @param query - The caller's raw search text
  * @param memoryType - The caller's memoryType filter, if any
  * @param semanticHits - Observation content → closeness rank (0 = closest), filled by searchNodes
- * @returns A new array; the input is not modified. `matched` marks the rows found by type, by
- *   the whole query, by all its words or by semantic search; they sort before the rest. `direct`
- *   marks those and every row of an entity found by its name.
+ * @returns A new array; the input is not modified. `matched` marks the rows found by the whole
+ *   query, by all its words or by semantic search, within the requested type if there is one.
+ *   `direct` marks those, every row of the requested type, and every row of an entity found by
+ *   its name; direct rows sort before the rest.
  */
 export function rankObservations(
 	entityName: string,
@@ -145,15 +149,16 @@ export function rankObservations(
 	const keyed = observations.map(o => {
 		const text = o.content.toLowerCase();
 		const typed = memoryType !== undefined && o.memoryType === memoryType ? 1 : 0;
-		const whole = phrase !== '' && text.includes(phrase) ? 1 : 0;
+		const whole = !byName && phrase !== '' && text.includes(phrase) ? 1 : 0;
 		const plain = required.length > 0 ? wordsOf(o.content) : '';
 		const every = required.length > 0 && required.every(w => plain.includes(` ${w} `)) ? 1 : 0;
-		const closeness = -(semanticHits.get(o.content) ?? Infinity);
-		const matched = typed === 1 || whole === 1 || every === 1 || closeness > -Infinity;
+		const closeness = byName ? -Infinity : -(semanticHits.get(o.content) ?? Infinity);
+		const hit = whole === 1 || every === 1 || closeness > -Infinity;
 		return {
-			o, matched,
-			direct: byName || matched,
-			keys: [typed, whole, every, closeness, words.filter(w => text.includes(w)).length],
+			o,
+			matched: hit && (memoryType === undefined || typed === 1),
+			direct: byName || typed === 1 || hit,
+			keys: [typed, whole, every, closeness, byName ? 0 : words.filter(w => text.includes(w)).length],
 		};
 	});
 	keyed.sort((a, b) => {

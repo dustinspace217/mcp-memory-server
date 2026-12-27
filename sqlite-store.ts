@@ -67,21 +67,24 @@ import { CORE_RELATION_TYPES, relationTypeKey, RELATION_VOCAB_FIXES } from './re
 import { personalizedPageRank, PPR_ALPHA } from './pagerank.js';
 
 /**
- * How many of the nearest observations a search by meaning reads. It is more than
- * the page limit because several can belong to one entity. It has a floor because
- * the limit says how much to show, not how hard to look: without one, limit 1 read
- * two rows and reported everything else as not found.
+ * How many of the nearest observations a search by meaning reads. It does not depend
+ * on the limit, because the limit says how much to show, not how hard to look: when it
+ * set both, limit 1 read two rows and reported everything else as not found, and the
+ * search_nodes handler, which asks again with a smaller limit when an answer is too
+ * large, would have lost entities it had already found.
  *
- * The floor is higher with a filter, because the vector index knows neither
- * project nor memoryType: rows of other projects or types are read first and
- * discarded afterwards. 80 is what the old default limit of 40 read; 200 was
- * already the floor for memoryType.
+ * More with a filter, because project, memoryType and asOf are applied after the vector
+ * index has answered, so rows they discard use up places. A match behind 200 nearer rows
+ * of other projects is still missed; that is why totalCount is described as a minimum.
  *
- * @param limit - Entities per page
- * @param filtered - True when a project or memoryType filter will discard some of the rows
+ * Not 200 everywhere: relevance order fuses this list with the text matches, and with
+ * the longer list 4 of 131 entities searched by their exact name fell out of the first
+ * twelve, against none with 80 (copy of the live database, 2026-12-27).
+ *
+ * @param filtered - True when a project, memoryType or asOf filter will discard some rows
  */
-function nearestRowsToRead(limit: number, filtered: boolean): number {
-  return Math.min(Math.max(limit * 2, filtered ? 200 : 80), 500);
+function nearestRowsToRead(filtered: boolean): number {
+  return filtered ? 200 : 80;
 }
 
 /**
@@ -3521,9 +3524,7 @@ export class SqliteStore implements GraphStore {
     // ── Relevance mode: fuse LIKE / FTS / vector candidate lists, return top-k ──
     // Branches here (after the CTE is assembled, before the recency outer query)
     // so both modes share ONE definition of "what matches" — the matched_ids CTE
-    // with its project/memoryType/temporal filters. The recency path below is
-    // untouched: existing callers (SessionStart hooks, paginating consumers) see
-    // byte-identical behavior when orderBy is omitted.
+    // with its project/memoryType/temporal filters.
     if (orderBy === 'relevance') {
       return this.searchNodesRanked(cteSql, cteParams, query, normalizedProject, memoryType, clampLimit(pagination?.limit), semanticHits);
     }
@@ -3601,11 +3602,10 @@ export class SqliteStore implements GraphStore {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
         if (queryEmbedding) {
-          const knnK = nearestRowsToRead(limit ?? 40, Boolean(memoryType || normalizedProject));
           const knnRows = this.db.prepare(`
             SELECT observation_id, distance
             FROM vec_observations
-            WHERE embedding MATCH ? AND k = ${knnK}
+            WHERE embedding MATCH ? AND k = ${nearestRowsToRead(Boolean(memoryType || normalizedProject || asOf))}
           `).all(
             Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength),
           ) as { observation_id: string; distance: number }[];
@@ -3752,10 +3752,10 @@ export class SqliteStore implements GraphStore {
    * Whether a search should have semantic matches, so that their absence is a fault
    * the caller must hear about: the model is loading or has failed, or the vector
    * extension did not load. False only when MEMORY_VECTOR_SEARCH=off, because a
-   * chosen setting is not a fault, and a flag on every answer would be ignored.
+   * chosen setting is not a fault.
    */
   private vectorSearchExpected(): boolean {
-    return this.embeddingPipeline.state.status !== 'unavailable' || !this.vectorSearchOff;
+    return !this.vectorSearchOff;
   }
 
   /**
@@ -3872,11 +3872,10 @@ export class SqliteStore implements GraphStore {
       try {
         const queryEmbedding = await this.embeddingPipeline.embed(query, 'query');
         if (queryEmbedding) {
-          const knnK = nearestRowsToRead(limit, Boolean(memoryType || normalizedProject));
           const knnRows = this.db.prepare(`
             SELECT observation_id, distance
             FROM vec_observations
-            WHERE embedding MATCH ? AND k = ${knnK}
+            WHERE embedding MATCH ? AND k = ${nearestRowsToRead(Boolean(memoryType || normalizedProject))}
           `).all(
             Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength),
           ) as { observation_id: string; distance: number }[];

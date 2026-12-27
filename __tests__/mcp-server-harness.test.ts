@@ -413,7 +413,7 @@ describe('in-process McpServer harness (Issue #81)', () => {
 	const useFakeVectors = async () => {
 		const sqliteVec = await import('sqlite-vec');
 		const internals = store as unknown as {
-			db: import('better-sqlite3').Database; vecTableExists: boolean; embeddingPipeline: unknown;
+			db: import('better-sqlite3').Database; vecTableExists: boolean; vectorSearchOff: boolean; embeddingPipeline: unknown;
 		};
 		sqliteVec.load(internals.db);
 		internals.db.exec('CREATE VIRTUAL TABLE vec_observations USING vec0(observation_id TEXT, embedding float[2] distance_metric=cosine)');
@@ -421,6 +421,7 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		const insert = internals.db.prepare('INSERT INTO vec_observations (observation_id, embedding) VALUES (?, ?)');
 		rows.forEach((r, i) => insert.run(String(r.id), Buffer.from(new Float32Array(r.content.includes('near') ? [1, i / 1000] : [-1, 0]).buffer)));
 		internals.vecTableExists = true;
+		internals.vectorSearchOff = false; // this suite runs with MEMORY_VECTOR_SEARCH=off
 		internals.embeddingPipeline = { state: { status: 'ready' }, embed: async () => new Float32Array([1, 0]) };
 	};
 
@@ -451,10 +452,39 @@ describe('in-process McpServer harness (Issue #81)', () => {
 		}
 	});
 
+	it.each([undefined, 'relevance'])('(h) looks equally far at every limit (order %s)', async (orderBy) => {
+		// 150 nearer rows of one entity stand before the only row of the other. The size
+		// retry asks again with a smaller limit, so a limit that also set how far to look
+		// would lose entities the first try had found. With a filter the search goes past
+		// the 150, without one it does not; what matters is that the limit changes neither.
+		await store.createEntities([
+			{ name: 'crowd', entityType: 'note', observations: Array.from({ length: 150 }, (_, i) => `near ${i}`) },
+			{ name: 'alone', entityType: 'note', observations: ['far away'] },
+		]);
+		await useFakeVectors();
+		for (const limit of [1, 40, 100]) {
+			expect((await searchNodes({ query: 'zebra stripes', orderBy, limit })).totalCount, `limit ${limit}`).toBe(1);
+			expect((await searchNodes({ query: 'zebra stripes', orderBy, limit, projectId: 'any' })).totalCount, `limit ${limit}, filtered`).toBe(2);
+		}
+	});
+
+	it('(h) finds a row that existed at a past date behind 150 nearer ones written since', async () => {
+		await store.createEntities([
+			{ name: 'since', entityType: 'note', observations: Array.from({ length: 150 }, (_, i) => `near ${i}`) },
+			{ name: 'then', entityType: 'note', observations: ['far away'] },
+		]);
+		const internals = store as unknown as { db: import('better-sqlite3').Database };
+		internals.db.exec("UPDATE entities SET created_at = '2020-01-01T00:00:00.000Z' WHERE name = 'then'");
+		internals.db.exec("UPDATE observations SET created_at = '2020-01-01T00:00:00.000Z' WHERE content = 'far away'");
+		await useFakeVectors();
+		const out = await searchNodes({ query: 'zebra stripes', asOf: '2021-01-01T00:00:00.000Z' });
+		expect(out.entities.map(e => e.name)).toEqual(['then']);
+	});
+
 	it.each([undefined, 'relevance'])('(h) says so when the search by meaning did not run (order %s)', async (orderBy) => {
 		await store.createEntities([{ name: 'e', entityType: 'note', observations: ['near'] }]);
 		await useFakeVectors();
-		const internals = store as unknown as { embeddingPipeline: unknown };
+		const internals = store as unknown as { embeddingPipeline: unknown; vectorSearchOff: boolean };
 		const embed = async () => new Float32Array([1, 0]);
 		const broken = {
 			loading: { state: { status: 'loading' }, embed },
@@ -466,8 +496,11 @@ describe('in-process McpServer harness (Issue #81)', () => {
 			internals.embeddingPipeline = pipeline;
 			expect((await searchNodes({ query: 'zebra', orderBy })).rankingDegraded, name).toEqual(['vector']);
 		}
-		// Vector search that is switched off is a choice, not a fault, so it is not reported.
+		// The vector extension did not load: nothing is loading or has failed, but it was wanted.
 		internals.embeddingPipeline = { state: { status: 'unavailable' }, embed };
+		expect((await searchNodes({ query: 'zebra', orderBy })).rankingDegraded, 'no extension').toEqual(['vector']);
+		// Vector search that is switched off is a choice, not a fault, so it is not reported.
+		internals.vectorSearchOff = true;
 		expect(await searchNodes({ query: 'zebra', orderBy })).not.toHaveProperty('rankingDegraded');
 	});
 

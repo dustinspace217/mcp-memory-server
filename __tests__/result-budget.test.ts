@@ -68,6 +68,25 @@ describe('rankObservations', () => {
 		expect(ranked[0].o).toBe(dated);
 	});
 
+	it('shows the newest rows first when the query only names the entity', () => {
+		// A search for "x-continuity-thread" asks where things stand now. Closeness to a
+		// name, or repeating it, says nothing about that and once put row 250 of 266 first.
+		const near = obs('close to the name', 2);
+		const says = obs('the hub-thread began here', 1);
+		const newest = obs('current state', 9);
+		const decision = obs('decided', 5, 'decision');
+		const hits = new Map([[near.content, 0]]);
+		for (const query of ['hub-thread', 'Hub Thread', 'hub']) {
+			const ranked = rankObservations('hub-thread', [near, says, newest, decision], query, undefined, hits);
+			expect(ranked.map(r => r.o), query).toEqual([newest, decision, near, says]);
+			expect(ranked.every(r => r.direct && !r.matched), query).toBe(true);
+		}
+		expect(rankObservations('hub-thread', [near, says, newest, decision], 'hub-thread', 'decision', hits).map(r => r.o))
+			.toEqual([decision, newest, near, says]);
+		// One word more is a question about a topic, so the match comes first again.
+		expect(rankObservations('hub-thread', [newest, says], 'hub-thread began', undefined, NO_HITS)[0].o).toBe(says);
+	});
+
 	it('treats the rows of an entity found by part of its name as direct', () => {
 		const rows = [obs('plain', 1)];
 		expect(rankObservations('mcp-memory-server', rows, 'Memory Server', undefined, NO_HITS)[0].direct).toBe(true);
@@ -184,6 +203,20 @@ describe('shapeSearchResult', () => {
 		expect(out.unshownHints!.map(h => h.slice(-8).trim())).toEqual([
 			'needle 2', 'needle 1', 'other 20', 'other 19', 'other 18', 'other 17', 'other 16', 'other 15', 'other 14', 'other 13']);
 		expect(out.unshownMatches).toBe(2);
+	});
+
+	it('counts as matches only rows that match the query, not every row of the requested type', () => {
+		const rows = [
+			obs('needle', 1, 'procedure'),
+			...Array.from({ length: 6 }, (_, i) => obs(`step ${i + 1}`, i + 2, 'procedure')),
+			obs('needle of another type', 28, 'fact'),
+		];
+		const out = shapeSearchResult(page([entity('hub', rows)]), 'needle', 'procedure', NO_HITS).entities[0];
+		expect(out.observations.map(o => o.content)).toEqual(['needle', 'step 6', 'step 5']);
+		// Rows of the requested type get their hints before newer rows of other types, and a
+		// match of another type is not what was asked for, so it is not counted.
+		expect(out.unshownHints!.map(h => h.split('] ')[1])).toEqual(['step 4', 'step 3', 'step 2', 'step 1', 'needle of another type']);
+		expect(out).not.toHaveProperty('unshownMatches');
 	});
 
 	it('does not count the rows of an entity found only by its name as matches', () => {
