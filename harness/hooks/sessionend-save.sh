@@ -49,7 +49,7 @@ log "START: helper running (pid $$)"
 #    delay is RE-ARMED right after the lock is acquired (see below), so it only
 #    has to outlast one live attempt (<= 310 s); 600 s is ~2x that and lets a
 #    shutdown-killed save replay at the first worker tick 10 min after staging,
-#    i.e. 5-25 min after the next boot (timer: OnBootSec=5min, OnUnitActiveSec=20min).
+#    i.e. 5-25 min after the user manager's next start (timer: OnActiveSec=5min, OnUnitActiveSec=20min).
 LOCK_PATH="${SESSIONEND_LOCK:-/tmp/claude/sessionend-save.lock}"
 WRITEAHEAD_DELAY="${SESSIONEND_WRITEAHEAD_DELAY:-600}"
 
@@ -66,12 +66,34 @@ fi
 # Last 300 lines: recent context is the most valuable and the full transcript
 # can exceed claude -p's window. tail seeks to EOF, so this is fast even on a
 # 40MB transcript.
-EXCERPT="/tmp/claude/transcript-excerpt-${SESSION_ID}.jsonl"
-tail -300 "$TRANSCRIPT_PATH" > "$EXCERPT"
+# $$ in the name: a compaction save, or a second end of the same session, can run at
+# the same time; with a shared name they deleted each other's files (review HM-01).
+EXCERPT="/tmp/claude/transcript-excerpt-${SESSION_ID}-$$.jsonl"
+drop_excerpt() {   # remove this run's own excerpt files
+    rm -f "$EXCERPT" "${EXCERPT%.jsonl}.txt" "${EXCERPT%.jsonl}.stream"
+}
+# A full /tmp leaves an empty or cut copy. An agent that read it would "succeed" and
+# the session's tail would be lost (review HM-02), so no live save runs on it: the
+# replay job below, on /home, gets its own copy straight from the transcript.
+COPIED=true
+if ! tail -300 "$TRANSCRIPT_PATH" > "$EXCERPT"; then
+    COPIED=false
+    log "FAIL: transcript could not be copied to $EXCERPT (disk full?), no live save"
+fi
+# fill_job FILE: the replay job's copy. Normally of the excerpt, so that it is the text
+# the hash below was taken from.
+fill_job() {
+    if [ "$COPIED" = true ]; then
+        cp "$EXCERPT" "$1"
+    else
+        tail -300 "$TRANSCRIPT_PATH" > "$1"
+    fi
+}
 
 # sed uses | as delimiter since paths contain /
+# The agent reads the .txt that save-agent-claude.sh makes from the excerpt.
 PROMPT=$(sed \
-    -e "s|{{TRANSCRIPT_PATH}}|$EXCERPT|g" \
+    -e "s|{{TRANSCRIPT_PATH}}|${EXCERPT%.jsonl}.txt|g" \
     -e "s|{{CWD}}|${CWD}|g" \
     -e "s|{{SESSION_ID}}|${SESSION_ID}|g" \
     "$PROMPT_TEMPLATE")
@@ -109,7 +131,9 @@ if [ -f "$QUEUE_LIB" ]; then
     # SFH-4). The hashes of this session's last 20 COMPLETED saves are kept per
     # session id under the queue root (written by the live path below and by
     # job.sh on replay; pruned after 30 days without a write or skip by the worker).
-    EXCERPT_HASH=$(sha256sum "$EXCERPT" 2>/dev/null | cut -d' ' -f1)
+    # Empty for an incomplete copy: its hash would name text that was never saved.
+    EXCERPT_HASH=""
+    [ "$COPIED" = false ] || EXCERPT_HASH=$(sha256sum "$EXCERPT" 2>/dev/null | cut -d' ' -f1)
     HASH_FILE="$MQ_ROOT/last-save/${SESSION_ID}"
     # -n guard: an empty hash (sha256sum failed) must never compare equal to a
     # missing file and skip a real save (QA 2026-10-05, SCR-11).
@@ -122,12 +146,12 @@ if [ -f "$QUEUE_LIB" ]; then
         # of a session that is still being resumed (review SL-5: it would then
         # save the unchanged tail once more).
         touch "$HASH_FILE" 2>/dev/null || true
-        rm -f "$EXCERPT"
+        drop_excerpt
         exit 0
     fi
 
     STAGE=$(mq_new_staging "sessionend-save")
-    if cp "$EXCERPT" "$STAGE/excerpt.jsonl"; then
+    if fill_job "$STAGE/excerpt.jsonl"; then
         # @@EXCERPT@@ is resolved by job.sh at RUN time — mq_enqueue moves the
         # job dir, so a staging path baked here would dangle (bug caught by the
         # harness test, 2026-07-02). The SESSION_ID sed is a harmless no-op kept
@@ -154,6 +178,9 @@ if [ -f "$QUEUE_LIB" ]; then
 # Replays a SessionEnd memory save whose live attempt did not complete
 # (killed by a shutdown, usage limit, timeout, ...).
 set -uo pipefail
+# Wait for the launcher on TERM. Without this line this script dies first, \`timeout\`
+# ends with it, and its KILL never reaches a claude that ignores TERM (review HL-03).
+trap 'exit 143' TERM
 DIR="\$(cd "\$(dirname "\$0")" && pwd)"
 # Already completed on an earlier attempt (the worker died between my .done and
 # its rm)? Then there is nothing to replay (QA 2026-10-05, SCR-12).
@@ -191,12 +218,9 @@ cd "\$(cat "\$DIR/cwd" 2>/dev/null)" 2>/dev/null || cd "\$HOME/Claude" || exit 1
 # pipe writer dies of SIGPIPE and pipefail reports 141, so a successful save
 # would count as a failed attempt (XFK-5; pipefail reports the rightmost non-zero
 # status, so a failing claude's own code wins either way).
-sed "s|@@EXCERPT@@|\$DIR/excerpt.jsonl|g" "\$DIR/prompt.txt" > "\$DIR/prompt.resolved" || exit 1
-CLAUDE_LIFECYCLE_AGENT=1 claude -p \\
-    --permission-mode bypassPermissions \\
-    --model sonnet \\
-    --no-session-persistence \\
-    --output-format text < "\$DIR/prompt.resolved" 8>&- || exit \$?
+sed "s|@@EXCERPT@@|\$DIR/excerpt.txt|g" "\$DIR/prompt.txt" > "\$DIR/prompt.resolved" || exit 1
+bash "\$HOME/.claude/hooks/save-agent-claude.sh" read "${SESSION_ID}-retry" "\$DIR/excerpt.jsonl" \\
+    < "\$DIR/prompt.resolved" 8>&- || exit \$?
 # 8>&- above: the lock fd must not leak to claude's process tree, or a lingering
 # descendant would hold the save lock after this script exits and every live
 # save would block forever (same fix as the live path's 9>&-, QA 2026-07-02;
@@ -226,12 +250,25 @@ JOBEOF
             log "WARN: write-ahead enqueue failed (rc=$?) — a killed save will not be retried"
         fi
     else
-        log "WARN: could not persist excerpt (cp rc=$?) — a killed save will not be retried"
+        log "WARN: could not persist excerpt (rc=$?) — a killed save will not be retried"
     fi
 else
     # Without the lib the helper is exactly the pre-2026-10-05 code: a shutdown
     # kill would leave no trace. Say so (QA 2026-10-05, SFH-1).
     log "WARN: queue lib missing at $QUEUE_LIB — write-ahead disabled, a killed save will not be retried"
+fi
+
+# No complete copy for a live save (HM-02): the replay job does it at the next tick.
+if [ "$COPIED" = false ]; then
+    if [ -n "$JOBDIR" ] && mq_make_due "$JOBDIR"; then
+        log "QUEUED: save will be made by the replay job (queue=$(basename "$JOBDIR"))"
+    elif [ -n "$JOBDIR" ]; then
+        log "WARN: the replay job could not be made due — it stays due ${WRITEAHEAD_DELAY}s after staging (queue=$(basename "$JOBDIR"))"
+    else
+        log "FAIL: no replay job either — this session's tail is not saved (transcript: $TRANSCRIPT_PATH)"
+    fi
+    drop_excerpt
+    exit 0
 fi
 
 # Serialize concurrent detached saves so back-to-back session-ends don't stack
@@ -251,7 +288,7 @@ flock 9
 if [ -n "$JOBDIR" ]; then
     if ! mq_job_present "$JOBDIR"; then
         log "SKIP: replay job already consumed by the worker while waiting for the lock — live save skipped to avoid a duplicate (queue=$(basename "$JOBDIR"))"
-        rm -f "$EXCERPT"
+        drop_excerpt
         exit 0
     fi
     mq_defer "$JOBDIR" "$WRITEAHEAD_DELAY" || log "WARN: could not re-arm the replay delay (rc=$?) — it stays due ${WRITEAHEAD_DELAY}s after staging"
@@ -276,11 +313,7 @@ STDERR_FILE="/tmp/claude/sessionend-stderr-${SESSION_ID}.txt"
 # pipefail reports 141, so a successful save is logged as a failure (pipefail
 # reports the rightmost non-zero status; a failing claude's own code wins
 # anyway) (cross-family QA 2026-10-05, XFK-5).
-CLAUDE_LIFECYCLE_AGENT=1 timeout -k 10 300 claude -p \
-    --permission-mode bypassPermissions \
-    --model sonnet \
-    --no-session-persistence \
-    --output-format text \
+timeout -k 10 300 bash "$HOME/.claude/hooks/save-agent-claude.sh" read "$SESSION_ID" "$EXCERPT" \
     <<< "$PROMPT" > "$STDOUT_FILE" 2> "$STDERR_FILE" 9>&-
 RC=$?
 if [ "$RC" -eq 0 ]; then
@@ -346,4 +379,4 @@ fi
 nohup python3 "$HOME/.claude/audit/run-memory-audit.py" --cwd "$CWD" >/dev/null 2>&1 9>&- &
 disown 2>/dev/null || true
 
-rm -f "$EXCERPT"
+drop_excerpt

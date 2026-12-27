@@ -498,6 +498,7 @@ def fetch_connections(conn, project, byte_budget=9000, max_neighbors=20):
 	]
 	shown = 0
 	for acount, imp, name, etype, headline, anchset, hl_source in scored:
+		name = " ".join(name.splitlines())  # a heading stays on one line
 		if shown >= max_neighbors:
 			break
 		via = ", ".join(sorted(anchors.get(a, a) for a in anchset)[:3])
@@ -538,7 +539,19 @@ def author_tag(source):
 	"""
 	if not source or source in local_sources():
 		return ""
-	return str(source)
+	return " ".join(str(source).splitlines())
+
+
+# A line of a row's text that starts with "#" could pass for one of the loader's own
+# headings: "### [L0] house-rules (procedure, imp=5)". Security audit 2026-12-24, SEC-M2.
+# Group 1: the start of the text or any character that ends a line. Group 2: what may
+# stand before the "#" and still look like nothing: blanks of any width, characters
+# with no width, and the quote mark ">" (review HL-08).
+HEADING_IN_TEXT = re.compile(
+	r"(^|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])"
+	r"([ \t\xa0\xad\u034f\u061c\u115f\u1160\u1680\u180b-\u180f\u2000-\u200f"
+	r"\u202a-\u202f\u205f-\u206f\u3000\u3164\ufe00-\ufe0f\ufeff\uffa0>]*)#"
+)
 
 
 def format_observation(layer, entity_name, mtype, importance, content, source=""):
@@ -552,8 +565,14 @@ def format_observation(layer, entity_name, mtype, importance, content, source=""
 	`[L0 · ChatGPT 5.5]` — so it sits where the eye already lands on every row
 	and cannot be mistaken for part of the entity name. Own rows stay `[L0]`.
 	`source` defaults to "" so older 5-tuple callers keep working.
+
+	One row can never look like two: a "#" that opens a line of the content gets a
+	backslash, and the heading's own fields are kept on one line. Rows without such
+	a line come out unchanged. The stored row is not touched.
 	"""
-	mtype_str = mtype or "?"
+	content = HEADING_IN_TEXT.sub(r"\1\2\\#", content or "")
+	entity_name = " ".join(str(entity_name).splitlines())
+	mtype_str = " ".join((mtype or "?").splitlines())
 	if importance == int(importance):
 		imp_str = str(int(importance))
 	else:

@@ -24,7 +24,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 HOOKS="$REPO/harness/hooks"
 
 SANDBOX="$(mktemp -d /tmp/claude/mq-test-XXXXXX 2>/dev/null || mktemp -d)"
-trap 'rm -rf "$SANDBOX"; rm -f /tmp/claude/*-tsess[0-9]*.jsonl /tmp/claude/sessionend-std*-tsess[0-9]*.txt /tmp/claude/last-memory-save-tsess[0-9]*.txt /tmp/claude/precompact-*-tsess[0-9]*.txt' EXIT
+trap 'rm -rf "$SANDBOX"; rm -f /tmp/claude/*-tsess[0-9]*.jsonl /tmp/claude/sessionend-std*-tsess[0-9]*.txt /tmp/claude/last-memory-save-tsess[0-9]*.txt /tmp/claude/precompact-*-tsess[0-9]*.txt /tmp/claude/transcript-excerpt-tsess[0-9]*' EXIT
 
 export MQ_ROOT="$SANDBOX/queue"
 export MQ_LOGFILE="$SANDBOX/hook-execution.log"
@@ -132,7 +132,9 @@ export HOME="$SANDBOX/home"
 mkdir -p "$HOME/.claude/hooks" "$HOME/Claude" "$SANDBOX/bin"
 cp "$HOOKS/pre-compact-agent.sh" "$HOOKS/sessionend-save.sh" \
    "$HOOKS/memory-queue-lib.sh" "$HOOKS/precompact-prompt.md" \
-   "$HOOKS/sessionend-prompt.md" "$HOME/.claude/hooks/"
+   "$HOOKS/sessionend-prompt.md" "$HOOKS/save-agent-claude.sh" "$HOOKS/condense-transcript.py" \
+   "$HOOKS/check-save-run.py" "$HOME/.claude/hooks/"
+echo '{"mcpServers":{"memory":{"command":"true"}}}' > "$HOME/.claude.json"
 # Every stub records what the queue looked like at the moment claude ran: job dir
 # names plus their meta. This is the only honest pin of the write-ahead ORDER
 # (a mutant that stages the job AFTER the live run keeps every log line in place;
@@ -145,9 +147,25 @@ SNAP="$SANDBOX/snap.txt"
 # the pipeline reports 141 (SIGPIPE) instead of 0 (a non-zero stub code would win, as
 # pipefail reports the rightmost non-zero status) — seen as a load-dependent flake in
 # the yield cell before this line existed.
+# good-stream.sh EXCERPT [MEMORY-STATUS] prints what claude prints for a run that
+# read the transcript and saved one row (with a status other than "connected": for
+# a run whose memory server never came up). Exit 0 alone no longer counts as a save.
+cat > "$SANDBOX/good-stream.sh" <<'GOODEOF'
+#!/bin/bash
+st="${2:-connected}"
+echo '{"type":"system","subtype":"init","mcp_servers":[{"name":"memory","status":"'"$st"'"}]}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"'"$1"'"}}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"text"}]}}'
+if [ "$st" = connected ]; then
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w","name":"mcp__memory__add_observations","input":{}}]}}'
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w","content":"ok"}]}}'
+fi
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[]}'
+GOODEOF
+MEMORY_STATUS=connected
 snapshot_stub() { # snapshot_stub EXIT-CODE [EXTRA-LINE]
-    printf '#!/bin/bash\ncat >> "%s/replay-stdin.txt"\n{ echo "== run $(date +%%s) ==" ; ls "$MQ_ROOT/jobs"; cat "$MQ_ROOT"/jobs/*/meta 2>/dev/null; } >> "%s"\n%s\nexit %s\n' \
-        "$SANDBOX" "$SNAP" "${2:-:}" "$1" > "$SANDBOX/bin/claude"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "%s/args.txt"\ncat > "%s/last-stdin.txt"\ncat "%s/last-stdin.txt" >> "%s/replay-stdin.txt"\n{ echo "== run $(date +%%s) ==" ; ls "$MQ_ROOT/jobs"; cat "$MQ_ROOT"/jobs/*/meta 2>/dev/null; } >> "%s"\n%s\n[ %s -ne 0 ] || bash "%s/good-stream.sh" "$(sed -n "s/.*[Rr]ead the transcript excerpt at: //p" "%s/last-stdin.txt")" %s\nexit %s\n' \
+        "$SANDBOX" "$SANDBOX" "$SANDBOX" "$SANDBOX" "$SNAP" "${2:-:}" "$1" "$SANDBOX" "$SANDBOX" "$MEMORY_STATUS" "$1" > "$SANDBOX/bin/claude"
     chmod +x "$SANDBOX/bin/claude"
 }
 snapshot_stub 1
@@ -155,7 +173,7 @@ export PATH="$SANDBOX/bin:$PATH"
 unset CLAUDE_LIFECYCLE_AGENT || true
 
 TRANSCRIPT="$SANDBOX/transcript.jsonl"
-for i in $(seq 1 12); do echo "{\"line\":$i}"; done > "$TRANSCRIPT"
+for i in $(seq 1 12); do echo "{\"type\":\"user\",\"message\":{\"content\":\"line $i\"}}"; done > "$TRANSCRIPT"
 
 HOOK_STDOUT=$(printf '{"transcript_path":"%s","cwd":"%s","session_id":"tsess1","trigger":"auto"}' \
     "$TRANSCRIPT" "$HOME/Claude" | bash "$HOME/.claude/hooks/pre-compact-agent.sh")
@@ -211,8 +229,8 @@ grep -q "flock -n" "$SJOB/job.sh" 2>/dev/null; check "writeahead: job.sh yields 
 snapshot_stub 0 "cat >> \"$SANDBOX/replay-stdin.txt\""
 bash "$WORKER"
 [ "$(cat "$MQ_ROOT/last-save/tsess2" 2>/dev/null)" = "$(sha256sum <(tail -300 "$TRANSCRIPT") | cut -d' ' -f1)" ]; check "replay: successful replay records the excerpt HASH (SFH-4, content pinned)" $?
-grep -q -- "$SJOB/excerpt.jsonl" "$SANDBOX/replay-stdin.txt" 2>/dev/null; check "replay: sessionend prompt resolves to the moved excerpt path" $?
-grep -q -- "$PJOB/excerpt.jsonl" "$SANDBOX/replay-stdin.txt" 2>/dev/null; check "replay: precompact prompt resolves to the moved excerpt path" $?
+grep -q -- "$SJOB/excerpt.txt" "$SANDBOX/replay-stdin.txt" 2>/dev/null; check "replay: sessionend prompt resolves to the moved excerpt path" $?
+grep -q -- "$PJOB/excerpt.txt" "$SANDBOX/replay-stdin.txt" 2>/dev/null; check "replay: precompact prompt resolves to the moved excerpt path" $?
 [ ! -d "$SJOB" ] && [ ! -d "$PJOB" ]; check "replay: successful jobs dequeued" $?
 
 # ── Write-ahead success path: live save wins → replay job cancelled ──────
@@ -227,7 +245,7 @@ QID3=$(grep "session=tsess3" "$HLOG" | grep -o "STAGED: .*queue=[^)]*" | sed 's/
 grep -q "session=tsess3" <<< "$(grep "SessionEndSave | OK: save completed; replay job cancelled (queue=$QID3)" "$HLOG")"; check "writeahead: OK line names the cancelled job (SLA-2)" $?
 if grep "session=tsess3" "$HLOG" | grep -q -E "QUEUED|WARN"; then false; else true; fi
 check "writeahead: no QUEUED/WARN for a clean success (TA-3)" $?
-grep -q "transcript-excerpt-tsess3.jsonl" "$SANDBOX/replay-stdin.txt" 2>/dev/null; check "writeahead: live save ran with the live excerpt" $?
+grep -q "transcript-excerpt-tsess3-[0-9]*\.txt" "$SANDBOX/replay-stdin.txt" 2>/dev/null; check "writeahead: live save ran with the live excerpt" $?
 [ "$(grep -c "^== run" "$SNAP")" -eq $(( SNAP_BEFORE + 1 )) ] && tail -n +"$(grep -n "^== run" "$SNAP" | tail -1 | cut -d: -f1)" "$SNAP" | grep -q "$QID3"
 check "writeahead: job existed when claude ran (success path, TA-1)" $?
 [ "$(cat "$MQ_ROOT/last-save/tsess3" 2>/dev/null)" = "$(sha256sum <(tail -300 "$TRANSCRIPT") | cut -d' ' -f1)" ]; check "writeahead: live success records the excerpt hash (SFH-4)" $?
@@ -239,7 +257,7 @@ grep -q "session=tsess3" <<< "$(grep "SessionEndSave | SKIP: excerpt unchanged" 
 [ "$(grep -c "^== run" "$SNAP")" -eq "$SNAP_BEFORE" ]; check "hash-skip: unchanged excerpt runs no claude and stages no job" $?
 if ls "$MQ_ROOT/jobs/"*sessionend-save* >/dev/null 2>&1; then false; else true; fi
 check "hash-skip: no job left behind by the skip" $?
-echo '{"line":13}' >> "$TRANSCRIPT"
+echo '{"type":"user","message":{"content":"line 13"}}' >> "$TRANSCRIPT"
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess3" "$TRANSCRIPT" "$HOME/Claude"
 [ "$(grep -c "^== run" "$SNAP")" -eq $(( SNAP_BEFORE + 1 )) ]; check "hash-skip: changed excerpt saves again" $?
 
@@ -271,7 +289,7 @@ check "kill-a: no outcome line (the silent shape the queue now covers)" $?
 snapshot_stub 0 "cat >> \"$SANDBOX/replay-stdin.txt\""
 mq_make_due "$MQ_ROOT/jobs/$QID5"
 bash "$WORKER"
-grep -q -- "$MQ_ROOT/jobs/$QID5/excerpt.jsonl" "$SANDBOX/replay-stdin.txt"; check "kill-a: worker replays the killed save from the moved excerpt" $?
+grep -q -- "$MQ_ROOT/jobs/$QID5/excerpt.txt" "$SANDBOX/replay-stdin.txt"; check "kill-a: worker replays the killed save from the moved excerpt" $?
 [ ! -d "$MQ_ROOT/jobs/$QID5" ]; check "kill-a: replayed job dequeued" $?
 
 # ── Kill cell (c): helper dies between claude exit 0 and mq_cancel (TA-4c) ──
@@ -352,7 +370,7 @@ bash "$WORKER"
 [ ! -d "$MQ_ROOT/jobs/$QID10" ] && [ "$(grep -c "^== run" "$SNAP")" -eq "$SNAP_BEFORE" ]; check "xfk-1: replay skips claude and dequeues when the live save already recorded this excerpt" $?
 
 # ── XFA-1: replay must create the lock's parent dir (a reboot erases /tmp/claude) ──
-echo '{"line":16}' >> "$TRANSCRIPT"
+echo '{"type":"user","message":{"content":"line 16"}}' >> "$TRANSCRIPT"
 SAVED_LOCK="$SESSIONEND_LOCK"; export SESSIONEND_LOCK="$SANDBOX/not-yet/lock"
 snapshot_stub 1
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess14" "$TRANSCRIPT" "$HOME/Claude"   # stages job.sh with the new lock path, fails -> due
@@ -373,7 +391,7 @@ check "done-marker: a completed job reads as consumed before the worker removes 
 rm -rf "$DONEJOB"
 
 # ── job.sh writes the .done marker itself on success (run it directly: the worker would rm the dir) ──
-echo '{"line":17}' >> "$TRANSCRIPT"
+echo '{"type":"user","message":{"content":"line 17"}}' >> "$TRANSCRIPT"
 snapshot_stub 1
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess15" "$TRANSCRIPT" "$HOME/Claude"   # fails -> due job
 QID15=$(grep "session=tsess15" "$HLOG" | grep -o "STAGED: .*queue=[^)]*" | sed 's/.*queue=//')
@@ -384,7 +402,7 @@ bash "$MQ_ROOT/jobs/$QID15/job.sh" >/dev/null 2>&1
 rm -rf "$MQ_ROOT/jobs/$QID15"
 
 # ── SCR-12: job.sh exits 0 at entry when its own .done already exists (worker died before rm) ──
-echo '{"line":18}' >> "$TRANSCRIPT"
+echo '{"type":"user","message":{"content":"line 18"}}' >> "$TRANSCRIPT"
 snapshot_stub 1
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess16" "$TRANSCRIPT" "$HOME/Claude"   # fails -> due job
 QID16=$(grep "session=tsess16" "$HLOG" | grep -o "STAGED: .*queue=[^)]*" | sed 's/.*queue=//')
@@ -407,12 +425,12 @@ snapshot_stub 0 'rm -rf "$MQ_ROOT"/jobs/*sessionend-save*'
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess11" "$TRANSCRIPT" "$HOME/Claude"
 grep "session=tsess11" "$HLOG" | grep -q "OK: save completed; replay job was already gone"; check "sta-3a: success with a vanished job logs the possible duplicate" $?
 # (b) failure, job gone -> WARN "already gone — the worker replayed it"
-echo '{"line":14}' >> "$TRANSCRIPT"
+echo '{"type":"user","message":{"content":"line 14"}}' >> "$TRANSCRIPT"
 snapshot_stub 1 'rm -rf "$MQ_ROOT"/jobs/*sessionend-save*'
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess12" "$TRANSCRIPT" "$HOME/Claude"
 grep "session=tsess12" "$HLOG" | grep -q "WARN: save failed but the replay job is already gone"; check "sta-3b: failure with a vanished job says the worker replayed it" $?
 # (c) success, cancel fails -> WARN "could not be removed"
-echo '{"line":15}' >> "$TRANSCRIPT"
+echo '{"type":"user","message":{"content":"line 15"}}' >> "$TRANSCRIPT"
 snapshot_stub 0 'chmod a-w "$MQ_ROOT/jobs"'
 bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess13" "$TRANSCRIPT" "$HOME/Claude" 2>/dev/null
 chmod u+w "$MQ_ROOT/jobs"
@@ -465,7 +483,7 @@ rm -rf "$MQ_LAST_JOB"
 # which is why this cell uses exit 0.)
 cp "$HOME/.claude/hooks/precompact-prompt.md" "$SANDBOX/precompact-prompt.md.orig"
 head -c 70000 /dev/zero | tr '\0' 'x' >> "$HOME/.claude/hooks/precompact-prompt.md"
-printf '#!/bin/bash\nexit 0\n' > "$SANDBOX/bin/claude"; chmod +x "$SANDBOX/bin/claude"
+printf '#!/bin/bash\nbash "%s/good-stream.sh" /tmp/claude/transcript-excerpt-tsess24-*.txt\nexit 0\n' "$SANDBOX" > "$SANDBOX/bin/claude"; chmod +x "$SANDBOX/bin/claude"
 printf '{"transcript_path":"%s","cwd":"%s","session_id":"tsess24","trigger":"auto"}' \
     "$TRANSCRIPT" "$HOME/Claude" | bash "$HOME/.claude/hooks/pre-compact-agent.sh" >/dev/null
 if grep "session=tsess24)" "$HLOG" | grep -q "FAIL:"; then false; else grep "session=tsess24)" "$HLOG" | grep -q "OK: claude -p completed"; fi
@@ -599,7 +617,7 @@ printf '{"transcript_path":"%s","cwd":"%s","session_id":"tsess32","trigger":"aut
 cp "$SANDBOX/precompact-prompt.md.orig" "$HOME/.claude/hooks/precompact-prompt.md"
 PJOB32=$(grep -l "tsess32-retry" "$MQ_ROOT"/jobs/*precompact-save*/prompt.txt 2>/dev/null | head -1 | xargs -r dirname)
 [ -n "$PJOB32" ] && sed -i 's/^NEXT_AFTER=.*/NEXT_AFTER=0/' "$PJOB32/meta"
-printf '#!/bin/bash\nexit 0\n' > "$SANDBOX/bin/claude"; chmod +x "$SANDBOX/bin/claude"
+printf '#!/bin/bash\nbash "%s/good-stream.sh" excerpt.txt\nexit 0\n' "$SANDBOX" > "$SANDBOX/bin/claude"; chmod +x "$SANDBOX/bin/claude"
 bash "$WORKER"
 [ -n "$PJOB32" ] && [ ! -d "$PJOB32" ] && [ ! -d "$MQ_ROOT/failed/$(basename "$PJOB32")" ]
 check "TA-6: precompact replay with a >64 KiB prompt and a non-reading claude succeeds (no 141)" $?
@@ -645,6 +663,155 @@ bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess34" "$TRANSCRIPT" "$HOME/Cla
 grep "session=tsess34)" "$HLOG" | grep -q "WARN: save completed but its excerpt hash could not be recorded"
 check "XFK-2: a hash path that is a directory makes the write fail with a WARN" $?
 rm -rf "$MQ_ROOT/last-save/tsess34"
+
+# ── Limits review 2026-12-24 ─────────────────────────────────────────────
+# precompact SID: run the PreCompact hook for one invented session, stdout shown.
+precompact() {
+    printf '{"transcript_path":"%s","cwd":"%s","session_id":"%s","trigger":"auto"}' "$TRANSCRIPT" "$HOME/Claude" "$1" \
+        | bash "$HOME/.claude/hooks/pre-compact-agent.sh"
+}
+
+# HL-02: claude ends normally (exit 0) but the memory server never came up. That is
+# a FAIL, the excerpt is not recorded as saved, and the replay job stays.
+echo '{"type":"user","message":{"content":"line 40"}}' >> "$TRANSCRIPT"
+MEMORY_STATUS=failed; snapshot_stub 0
+bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess40" "$TRANSCRIPT" "$HOME/Claude"
+QID40=$(grep "session=tsess40)" "$HLOG" | grep -o "STAGED: .*queue=[^)]*" | sed 's/.*queue=//')
+grep "session=tsess40)" "$HLOG" | grep -q "FAIL: claude -p exit=4 (stdout=FAULT.*memory server failed"
+check "HL-02: sessionend: exit 0 without a memory server is logged as FAIL with the reason" $?
+[ -n "$QID40" ] && [ -d "$MQ_ROOT/jobs/$QID40" ] && [ ! -e "$MQ_ROOT/last-save/tsess40" ]
+check "HL-02: sessionend: the replay job stays and no hash is recorded" $?
+bash "$WORKER"
+grep -q "^ATTEMPTS=1$" "$MQ_ROOT/jobs/$QID40/meta" 2>/dev/null; check "HL-02: a replay with the same fault counts as a failed attempt" $?
+precompact tsess41 >/dev/null
+grep "session=tsess41)" "$HLOG" | grep -q "FAIL: claude -p exit=4" && [ ! -e /tmp/claude/last-memory-save-tsess41.txt ] \
+    && grep -q "tsess41-retry" "$MQ_ROOT"/jobs/*precompact-save*/prompt.txt
+check "HL-02: precompact: same fault is a FAIL, queued, and sets no debounce stamp" $?
+MEMORY_STATUS=connected; snapshot_stub 0
+sed -i 's/^NEXT_AFTER=.*/NEXT_AFTER=0/' "$MQ_ROOT"/jobs/*/meta
+bash "$WORKER"
+[ -z "$(ls "$MQ_ROOT/jobs")" ] && [ -e "$MQ_ROOT/last-save/tsess40" ]; check "HL-02: once the server is back, both replays succeed" $?
+
+# HL-01: the agent writes in a private folder; the hook delivers from there.
+snapshot_stub 0 'W=$(sed -n "s|.* \\(/var/tmp/claude-save-[A-Za-z0-9]*\\)/compact-instructions-.*|\\1|p" "$SNAPDIR/last-stdin.txt"); echo "$W" > "$SNAPDIR/workdir.txt"; echo "KEEP-THIS" > "$W/compact-instructions-tsess42.txt"; echo "BRIEF" > "$W/compact-briefing-tsess42.md"'
+rm -f /tmp/claude/last-memory-save-tsess42.txt
+OUT42=$(precompact tsess42); W42=$(cat "$SANDBOX/workdir.txt")
+[ "$OUT42" = "KEEP-THIS" ] && [ "$(cat /tmp/claude/compact-briefing-tsess42.md 2>/dev/null)" = "BRIEF" ]
+check "HL-01: instructions and briefing written in the private folder are delivered" $?
+[ -n "$W42" ] && [ ! -e "$W42" ]; check "HL-01: the private folder is gone afterwards" $?
+rm -f /tmp/claude/compact-briefing-tsess42.md
+
+# HL-06: every limit is really passed (args.txt holds one argument per line). The
+# line after a flag is its value.
+arg() { grep -Fx -A1 -- "$1" "$SANDBOX/args.txt" | sed -n 2p; }
+[ "$(arg --permission-mode)" = dontAsk ] && [ "$(arg --tools)" = "Read,Write,Edit" ]; check "HL-06: write mode: dontAsk and three built-in tools" $?
+grep -Fxq -- --strict-mcp-config "$SANDBOX/args.txt" && [ "$(arg --mcp-config)" = '{"mcpServers":{"memory":{"command":"true"}}}' ]
+check "HL-06: only the memory server" $?
+case ",$(arg --allowedTools)," in *",Edit(/$W42/compact-*-tsess42.*),"*) true;; *) false;; esac
+check "HL-06: write mode may edit only in its private folder" $?
+[ "$(arg --allowedTools | tr ',' '\n' | grep -c .)" -eq 10 ]; check "HL-06: Read, eight memory tools and that one rule are allowed, nothing else" $?
+for rule in 'mcp__memory__delete_*' 'mcp__claude-artifacts__*' 'Edit(//home/**)' 'Edit(//tmp/**)' 'Read(~/.claude.json*)' 'Read(~/.claude/.credentials.json)'; do
+    arg --disallowedTools | tr ',' '\n' | grep -Fxq -- "$rule"; check "HL-06: denied: $rule" $?
+done
+# Claude Code attaches a file named as @/path after a blank or at a line start.
+no_mention() { ! grep -Eq "(^|[[:space:]\"'(])@" "$SANDBOX/last-stdin.txt" && [ -s "$SANDBOX/last-stdin.txt" ]; }
+no_mention; check "the prompt before compaction names no file with @" $?
+snapshot_stub 0 'echo "${ENABLE_TOOL_SEARCH:-unset} ${CLAUDE_LIFECYCLE_AGENT:-unset}" > "$SNAPDIR/env.txt"'
+echo '{"type":"user","message":{"content":"line 43"}}' >> "$TRANSCRIPT"
+bash "$HOME/.claude/hooks/sessionend-save.sh" "tsess43" "$TRANSCRIPT" "$HOME/Claude"
+[ "$(arg --tools)" = Read ] && ! arg --allowedTools | grep -q Edit; check "HL-06: read mode has Read only and no edit rule" $?
+[ "$(cat "$SANDBOX/env.txt")" = "false 1" ]; check "tool search is off (memory tools load in full), recursion guard is on" $?
+no_mention; check "the session-end prompt names no file with @" $?
+
+# A timeout still reaches claude, and leaves neither a stream nor a private folder.
+snapshot_stub 0 'sed -n "s|.*\\(/var/tmp/claude-save-[A-Za-z0-9]*\\)/compact-instructions-.*|\\1|p" "$SNAPDIR/last-stdin.txt" > "$SNAPDIR/workdir.txt"; echo $$ > "$SNAPDIR/pid.txt"; sleep 30'
+cp "$TRANSCRIPT" "$SANDBOX/t44.jsonl"; T0=$(date +%s)
+timeout -k 5 2 bash "$HOME/.claude/hooks/save-agent-claude.sh" write tsess44 "$SANDBOX/t44.jsonl" < "$HOME/.claude/hooks/precompact-prompt.md" >/dev/null; rc=$?
+[ "$rc" -eq 124 ] && [ $(( $(date +%s) - T0 )) -lt 6 ] && ! kill -0 "$(cat "$SANDBOX/pid.txt")" 2>/dev/null; check "timeout: rc 124 and claude is gone" $?
+[ ! -e "$SANDBOX/t44.stream" ] && [ -s "$SANDBOX/workdir.txt" ] && [ ! -e "$(cat "$SANDBOX/workdir.txt")" ]; check "timeout: nothing left behind" $?
+
+# ── Second review 2026-12-24 (HM) ────────────────────────────────────────
+rm -rf "$MQ_ROOT"/jobs/*
+sessionend() { bash "$HOME/.claude/hooks/sessionend-save.sh" "$1" "$TRANSCRIPT" "$HOME/Claude"; }
+# overlap SID HOOK HOOK SIGN: two runs of one session at once. claude in the first run
+# waits until the log shows SIGN for the second one, so each needs its files while the
+# other one works and cleans up.
+overlap() {
+    local sid="$1" first second
+    cat > "$SANDBOX/bin/claude" <<STUB
+#!/bin/bash
+p=\$(sed -n 's/.*[Rr]ead the transcript excerpt at: //p')
+if mkdir "$SANDBOX/first-$sid" 2>/dev/null; then
+    for _ in \$(seq 60); do [ -e "$SANDBOX/go-$sid" ] && break; sleep 0.25; done
+fi
+[ -s "\$p" ] || exit 9
+bash "$SANDBOX/good-stream.sh" "\$p"
+STUB
+    "$2" "$sid" >/dev/null & first=$!
+    for _ in $(seq 40); do [ -d "$SANDBOX/first-$sid" ] && break; sleep 0.25; done
+    "$3" "$sid" >/dev/null & second=$!
+    for _ in $(seq 40); do [ "$(grep "session=$sid)" "$HLOG" | grep -c "$4")" -ge "$5" ] && break; sleep 0.25; done
+    touch "$SANDBOX/go-$sid"
+    wait "$first" "$second"
+    [ "$(grep "session=$sid)" "$HLOG" | grep -cE "OK: (claude -p|save) completed")" -eq 2 ] \
+        && ! grep "session=$sid)" "$HLOG" | grep -q FAIL && ! ls /tmp/claude/transcript-excerpt-"$sid"* >/dev/null 2>&1
+}
+echo '{"type":"user","message":{"content":"line 50"}}' >> "$TRANSCRIPT"
+overlap tsess50 precompact precompact "OK: claude -p" 1; check "HM-01: two compactions of one session at once: both saved, no FAIL, no file left" $?
+overlap tsess51 sessionend sessionend "STAGED" 2; check "HM-01: two ends of one session at once: both saved, no FAIL, no file left" $?
+overlap tsess52 precompact sessionend "OK: save" 1; check "HM-01: a session that ends during its own compaction: both saved" $?
+
+rm -rf "$MQ_ROOT"/jobs/*
+# HM-02: /tmp is full: `tail` leaves a cut copy there and exits 1, /home has room.
+cat > "$SANDBOX/bin/tail" <<'STUB'
+#!/bin/bash
+case "$(readlink /proc/$$/fd/1)" in
+    /tmp/claude/transcript-excerpt-*) /usr/bin/tail "$@" | head -n 6; echo "tail: write error: No space left on device" >&2; exit 1;;
+esac
+exec /usr/bin/tail "$@"
+STUB
+chmod +x "$SANDBOX/bin/tail"; hash -r; snapshot_stub 0
+RUNS=$(grep -c "^== run" "$SNAP")
+sessionend tsess53 2>/dev/null; J53=$(echo "$MQ_ROOT"/jobs/*sessionend-save*)
+grep "session=tsess53)" "$HLOG" | grep -q "FAIL: transcript could not be copied"; check "HM-02: sessionend: a cut copy is a FAIL" $?
+[ "$(grep -c "^== run" "$SNAP")" -eq "$RUNS" ] && [ ! -e "$MQ_ROOT/last-save/tsess53" ]; check "HM-02: sessionend: no agent runs on it, no hash is recorded" $?
+cmp -s "$J53/excerpt.jsonl" <(/usr/bin/tail -300 "$TRANSCRIPT") && [ "$(sed -n 's/^NEXT_AFTER=//p' "$J53/meta")" -le "$(date +%s)" ]; check "HM-02: sessionend: the replay job holds the whole excerpt and is due" $?
+OUT54=$(precompact tsess54 2>/dev/null); J54=$(echo "$MQ_ROOT"/jobs/*precompact-save*)
+grep "session=tsess54)" "$HLOG" | grep -q "FAIL: transcript could not be copied" && [ -n "$OUT54" ] && [ "$(grep -c "^== run" "$SNAP")" -eq "$RUNS" ]; check "HM-02: precompact: a cut copy is a FAIL, the fallback text is delivered, no agent runs" $?
+cmp -s "$J54/excerpt.jsonl" <(/usr/bin/tail -400 "$TRANSCRIPT") && [ ! -e /tmp/claude/last-memory-save-tsess54.txt ]; check "HM-02: precompact: the replay job holds the whole excerpt, no debounce stamp" $?
+bash "$WORKER"; [ -z "$(ls "$MQ_ROOT/jobs")" ] && [ "$(grep -c "^== run" "$SNAP")" -eq $(( RUNS + 2 )) ]; check "HM-02: both replays succeed" $?
+rm -f "$SANDBOX/bin/tail"; hash -r
+STAGE=$(mq_new_staging "t-empty"); : > "$STAGE/excerpt.jsonl"
+printf '#!/bin/bash\nbash "$HOME/.claude/hooks/save-agent-claude.sh" read tsess55 "$(dirname "$0")/excerpt.jsonl" <<< save\n' > "$STAGE/job.sh"
+mq_enqueue "$STAGE" 30; bash "$WORKER"
+grep -q "^ATTEMPTS=1$" "$MQ_LAST_JOB/meta" 2>/dev/null && grep -q "excerpt is empty" "$MQ_LAST_JOB/run.log"; check "HM-02: a replay on an empty transcript fails, the job stays" $?
+rm -rf "$MQ_LAST_JOB"
+
+# HM-07: a claude that ignores TERM is killed after the grace period, and the log says how far a stopped run got.
+grep "session=tsess44)" "$HLOG" | grep -q "WARN: stopped by TERM: FAULT: run checked"; check "HM-07: the verdict of a stopped run is logged" $?
+printf '#!/bin/bash\ntrap "" TERM\necho $$ > "%s/pid56.txt"\nsleep 30\n' "$SANDBOX" > "$SANDBOX/bin/claude"; cp "$TRANSCRIPT" "$SANDBOX/t56.jsonl"
+timeout -k 2 2 bash "$HOME/.claude/hooks/save-agent-claude.sh" read tsess56 "$SANDBOX/t56.jsonl" <<< save >/dev/null 2>&1; rc=$?
+sleep 0.5; [ "$rc" -eq 137 ] && ! kill -0 "$(cat "$SANDBOX/pid56.txt")" 2>/dev/null; check "HM-07: a claude that ignores TERM is killed" $?
+kill -9 "$(cat "$SANDBOX/pid56.txt")" 2>/dev/null
+
+# HL-03: the same for a replay, through the job.sh that each hook writes.
+rm -rf "$MQ_ROOT"/jobs/*; snapshot_stub 1
+echo '{"type":"user","message":{"content":"line 58"}}' >> "$TRANSCRIPT"
+sessionend tsess58; precompact tsess59 >/dev/null
+printf '#!/bin/bash\ntrap "" TERM\necho $$ > "%s/pid58.txt"\nsleep 30\n' "$SANDBOX" > "$SANDBOX/bin/claude"
+for kind in sessionend precompact; do
+    rm -f "$SANDBOX/pid58.txt"
+    timeout -k 2 2 bash "$MQ_ROOT"/jobs/*"$kind"-save*/job.sh >/dev/null 2>&1; rc=$?
+    sleep 0.5; [ "$rc" -eq 137 ] && [ -s "$SANDBOX/pid58.txt" ] && ! kill -0 "$(cat "$SANDBOX/pid58.txt")" 2>/dev/null; check "HL-03: $kind replay: a claude that ignores TERM is killed" $?
+    kill -9 "$(cat "$SANDBOX/pid58.txt")" 2>/dev/null
+done
+rm -rf "$MQ_ROOT"/jobs/*
+
+# HM-08: no private folder can be made: the rows are saved, without the right to write files.
+printf '#!/bin/bash\ncase "$*" in *claude-save-*) exit 1;; esac\nexec /usr/bin/mktemp "$@"\n' > "$SANDBOX/bin/mktemp"; chmod +x "$SANDBOX/bin/mktemp"; hash -r
+snapshot_stub 0; precompact tsess57 >/dev/null
+grep "session=tsess57)" "$HLOG" | grep -q "OK: claude -p completed" && grep "session=tsess57)" "$HLOG" | grep -q "WARN: no private folder in /var/tmp" && [ "$(arg --tools)" = Read ]; check "HM-08: without /var/tmp the save still runs, read-only" $?
+rm -f "$SANDBOX/bin/mktemp"; hash -r
 
 echo "---"
 echo "RESULT: $PASS passed, $FAIL failed"

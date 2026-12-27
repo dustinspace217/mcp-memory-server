@@ -40,7 +40,7 @@ harness/
 ├── install.sh                 # idempotent installer
 ├── paths.sh                   # path mapping shared by install.sh and check-sync.sh
 ├── check-sync.sh              # reports hooks and skills whose deployed copy differs (see Updating)
-├── hooks/                     # 16 files — wire the server into Claude Code's lifecycle
+├── hooks/                     # 19 files — wire the server into Claude Code's lifecycle
 │   ├── load-l0-context.py            # SessionStart × 3 chunks
 │   ├── load-continuity-thread.py     # SessionStart per-project continuity thread
 │   ├── check-memory-freshness.py     # SessionStart freshness scan
@@ -50,6 +50,9 @@ harness/
 │   ├── session-end-agent.sh          # SessionEnd orchestrator (launches detached save)
 │   ├── sessionend-save.sh            # detached SessionEnd save worker
 │   ├── sessionend-prompt.md          # prompt body for the SessionEnd agent
+│   ├── save-agent-claude.sh          # runs either save agent with only the tools it needs
+│   ├── condense-transcript.py        # turns the raw transcript into text the agent can read
+│   ├── check-save-run.py             # judges afterwards whether the run did its work
 │   ├── pre-compact-agent.sh          # PreCompact orchestrator
 │   ├── precompact-prompt.md          # prompt body for the PreCompact agent
 │   ├── post-compact-agent.sh         # PostCompact orchestrator
